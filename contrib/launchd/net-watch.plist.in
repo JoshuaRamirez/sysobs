@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>              <string>@LABEL@</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@PY@</string>
+    <string>@NETWATCH@</string>
+    <string>run</string>
+    <string>--host</string><string>api.anthropic.com</string>
+    <string>--interval</string><string>30</string>
+    <string>--name</string><string>anthropic</string>
+  </array>
+  <key>RunAtLoad</key>          <true/>
+  <key>KeepAlive</key>          <true/>
+  <key>ThrottleInterval</key>   <integer>10</integer>
+  <key>ProcessType</key>        <string>Background</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NET_WATCH_HOME</key>   <string>@STORE@</string>
+  </dict>
+  <key>StandardOutPath</key>    <string>@LOGDIR@/net-watch.log</string>
+  <key>StandardErrorPath</key>  <string>@LOGDIR@/net-watch.log</string>
+</dict>
+</plist>
