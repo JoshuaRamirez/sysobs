@@ -582,6 +582,24 @@ Generated rather than drawn, and the element names are read from the same
 A diagram maintained by hand drifts from the thing it describes, and a drifted
 diagram is worse than none.
 
+## Companion: net-watch (one endpoint's reachability)
+
+`bin/net-watch` is a separate, stdlib-only probe for one TLS endpoint
+(default `api.anthropic.com:443`). Every 30 s it connects and completes a TLS
+handshake over IPv4 and over IPv6 separately, logs each failure in full
+(address, result: refused / timeout / dns_failure / tls_error / unreachable /
+reset, connect time, load average, default route), counts successes per
+minute, and logs changes of the default route or Wi-Fi link. It writes only to
+`$NET_WATCH_HOME` (default `~/.local/state/net-watch/<name>-YYYY-MM-DD.jsonl`),
+never to the sysobs store.
+
+    net-watch probe                 one round, printed
+    net-watch report --since 2h     failures by family, near route changes,
+                                    lined up with Claude Code's own API errors
+    net-watch selftest              stubbed fixtures, no network
+
+`contrib/launchd/net-watch.plist.in` runs it as a user launch agent.
+
 ## Selftest
 
 `sysobs selftest` runs 75 fixtures in a temporary store, no privileges and no

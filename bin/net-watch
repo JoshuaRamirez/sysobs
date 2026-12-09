@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""net-watch — probe one TLS endpoint on a schedule and log every failure.
+
+Built to answer "why does Claude Code keep saying Connection refused
+(ECONNREFUSED)?": every tick it opens a TCP connection and a TLS handshake to
+HOST:PORT over IPv4 and over IPv6 separately, and records the result of each.
+
+    net-watch run [--host H] [--port P] [--interval 30] [--name anthropic]
+    net-watch probe [--host H] [--json]            one round, printed
+    net-watch report [--since 2h] [--claude-dirs ~/.claude*] [--json]
+    net-watch selftest
+
+Log: $NET_WATCH_HOME (default ~/.local/state/net-watch)/<name>-YYYY-MM-DD.jsonl,
+one JSON object per line, local dates. Kinds:
+
+    start     the watcher started (host, port, interval, pid)
+    probe     a failed probe, in full: family, address, result, connect_ms,
+              errno, error, loadavg, default route
+    minute    successes, counted per minute and family, with mean connect_ms
+    route     the default route (interface, gateway) or Wi-Fi link changed
+
+Results: ok, refused, timeout, dns_failure, tls_error, unreachable, reset, error.
+A refusal's connect_ms says where it came from: well under the usual round
+trip means something on this Mac or the local network refused it.
+
+No secrets: only addresses, timings, error names and route facts are written.
+Stdlib only; needs no privileges and no network beyond the probe itself.
+"""
+from __future__ import annotations
+
+import argparse
+import errno as errno_mod
+import glob
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+DEFAULT_HOST = "api.anthropic.com"
+DEFAULT_PORT = 443
+FAMILIES = {"v4": socket.AF_INET, "v6": socket.AF_INET6}
+FAILURE_PATTERNS = ("ECONNREFUSED", "Connection refused", "ECONNRESET", "Connection dropped",
+                    "Unable to connect", "timed out", "Connection lost", "stopped arriving",
+                    "Self-signed certificate")
+
+
+def home() -> Path:
+    return Path(os.environ.get("NET_WATCH_HOME", Path.home() / ".local/state/net-watch"))
+
+
+def now_local() -> datetime:
+    return datetime.now().astimezone()
+
+
+def iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="milliseconds")
+
+
+# ---------------------------------------------------------------- probing
+
+def classify(exc: BaseException) -> str:
+    if isinstance(exc, socket.gaierror):
+        return "dns_failure"
+    if isinstance(exc, ConnectionRefusedError):
+        return "refused"
+    if isinstance(exc, ConnectionResetError):
+        return "reset"
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, ssl.SSLError) or isinstance(exc, ssl.CertificateError):
+        return "tls_error"
+    if isinstance(exc, OSError) and exc.errno in (errno_mod.ENETUNREACH, errno_mod.EHOSTUNREACH,
+                                                  errno_mod.EADDRNOTAVAIL, errno_mod.ENETDOWN):
+        return "unreachable"
+    return "error"
+
+
+def probe_family(host: str, port: int, fam_name: str, timeout: float = 5.0,
+                 resolver=socket.getaddrinfo, connector=None) -> dict:
+    """One TCP connect + TLS handshake over one address family."""
+    rec = {"family": fam_name, "address": None, "result": "ok", "connect_ms": None,
+           "tls_ms": None, "errno": None, "error": None}
+    try:
+        infos = resolver(host, port, FAMILIES[fam_name], socket.SOCK_STREAM)
+        # macOS may hand back IPv4-mapped (::ffff:a.b.c.d) answers for AF_INET6;
+        # those travel over IPv4, so prefer a native IPv6 address.
+        native = [i for i in infos if not str(i[4][0]).startswith("::ffff:")]
+        addr = (native or infos)[0][4]
+        rec["address"] = addr[0]
+        if not native and fam_name == "v6":
+            rec["v4_mapped_only"] = True
+    except Exception as exc:  # noqa: BLE001 - every failure is data
+        rec.update(result=classify(exc), error=f"{type(exc).__name__}: {exc}"[:300],
+                   errno=getattr(exc, "errno", None))
+        return rec
+    connector = connector or _real_connect
+    t0 = time.monotonic()
+    stage = "connect"
+    try:
+        sock = connector(FAMILIES[fam_name], addr, timeout)
+        rec["connect_ms"] = round((time.monotonic() - t0) * 1000, 1)
+        stage = "tls"
+        t1 = time.monotonic()
+        try:
+            ctx = ssl.create_default_context()
+            with ctx.wrap_socket(sock, server_hostname=host) as tls:
+                rec["tls_ms"] = round((time.monotonic() - t1) * 1000, 1)
+                rec["tls_version"] = tls.version()
+        finally:
+            sock.close()
+    except Exception as exc:  # noqa: BLE001
+        if rec["connect_ms"] is None:
+            rec["connect_ms"] = round((time.monotonic() - t0) * 1000, 1)
+        result = classify(exc)
+        if stage == "tls" and result in ("error", "reset", "timeout"):
+            rec["stage"] = "tls"
+        rec.update(result=result, error=f"{type(exc).__name__}: {exc}"[:300],
+                   errno=getattr(exc, "errno", None))
+    return rec
+
+
+def _real_connect(family, addr, timeout):
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(addr)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def _run(cmd: list[str], timeout: float = 5.0) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def parse_route(text: str) -> dict:
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.strip().partition(":")
+        if k in ("gateway", "interface"):
+            out[k] = v.strip()
+    return out
+
+
+def network_state(runner=_run) -> dict:
+    """Default routes and the Wi-Fi link: what a change in the network looks like."""
+    v4 = parse_route(runner(["/sbin/route", "-n", "get", "default"]))
+    v6 = parse_route(runner(["/sbin/route", "-n", "get", "-inet6", "default"]))
+    wifi = {}
+    for line in runner(["/usr/sbin/ipconfig", "getsummary", "en0"]).splitlines():
+        k, _, v = line.strip().partition(" : ")
+        if k == "LinkStatusActive":
+            wifi["link"] = v.strip()
+        elif k == "BSSID":
+            wifi["bssid_set"] = bool(v.strip())
+    return {"v4": v4, "v6": v6, "wifi": wifi}
+
+
+# ---------------------------------------------------------------- logging
+
+class Log:
+    def __init__(self, base: Path, name: str):
+        self.base, self.name = base, name
+        base.mkdir(parents=True, exist_ok=True)
+
+    def path_for(self, dt: datetime) -> Path:
+        return self.base / f"{self.name}-{dt.strftime('%Y-%m-%d')}.jsonl"
+
+    def write(self, rec: dict, dt: datetime | None = None) -> None:
+        dt = dt or now_local()
+        rec = {"ts": iso(dt), **rec}
+        with open(self.path_for(dt), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, sort_keys=False) + "\n")
+
+
+class MinuteCounter:
+    """Successes counted per minute and family; flushed when the minute turns."""
+
+    def __init__(self):
+        self.minute = None
+        self.counts: dict[str, list[float]] = {}
+
+    def add(self, minute: str, fam: str, ms: float | None, log: Log) -> None:
+        self.roll(minute, log)
+        self.counts.setdefault(fam, []).append(ms or 0.0)
+
+    def roll(self, minute: str, log: Log) -> None:
+        if self.minute is not None and minute != self.minute:
+            self.flush(log)
+        self.minute = minute
+
+    def flush(self, log: Log) -> None:
+        if self.minute and self.counts:
+            log.write({"kind": "minute", "minute": self.minute,
+                       "ok": {f: len(v) for f, v in sorted(self.counts.items())},
+                       "connect_ms_mean": {f: round(sum(v) / len(v), 1)
+                                           for f, v in sorted(self.counts.items())}})
+        self.counts = {}
+
+
+def one_round(host, port, log: Log, counter: MinuteCounter, last_net: dict | None,
+              prober=probe_family, net=network_state, clock=now_local) -> dict:
+    dt = clock()
+    state = net()
+    if last_net is not None and state != last_net:
+        log.write({"kind": "route", "before": last_net, "after": state}, dt)
+    minute = dt.strftime("%Y-%m-%dT%H:%M")
+    counter.roll(minute, log)
+    for fam in FAMILIES:
+        rec = prober(host, port, fam)
+        if rec["result"] == "ok":
+            counter.add(minute, fam, rec["connect_ms"], log)
+        else:
+            rec = {"kind": "probe", "host": host, "port": port, **rec,
+                   "loadavg": [round(x, 2) for x in os.getloadavg()],
+                   "route": state.get(fam, {})}
+            log.write(rec, dt)
+    return state
+
+
+def cmd_run(args) -> int:
+    log = Log(home(), args.name)
+    log.write({"kind": "start", "host": args.host, "port": args.port,
+               "interval": args.interval, "pid": os.getpid()})
+    counter = MinuteCounter()
+    last = None
+    while True:
+        started = time.monotonic()
+        try:
+            last = one_round(args.host, args.port, log, counter, last)
+        except Exception as exc:  # noqa: BLE001 - the watcher must keep going
+            log.write({"kind": "watcher_error", "error": f"{type(exc).__name__}: {exc}"[:300]})
+        time.sleep(max(1.0, args.interval - (time.monotonic() - started)))
+
+
+def cmd_probe(args) -> int:
+    recs = [probe_family(args.host, args.port, f) for f in FAMILIES]
+    if args.json:
+        print(json.dumps({"network": network_state(), "probes": recs}, indent=2))
+    else:
+        for r in recs:
+            print(f"{r['family']} {r['address']} {r['result']} connect={r['connect_ms']}ms "
+                  f"tls={r['tls_ms']}ms {r['error'] or ''}")
+    return 0 if all(r["result"] == "ok" for r in recs) else 1
+
+
+# ---------------------------------------------------------------- report
+
+def parse_since(text: str) -> timedelta:
+    unit = text[-1]
+    n = float(text[:-1])
+    return {"m": timedelta(minutes=n), "h": timedelta(hours=n), "d": timedelta(days=n)}[unit]
+
+
+def read_log(base: Path, name: str, since: datetime) -> list[dict]:
+    out = []
+    day = since.date()
+    while day <= now_local().date():
+        p = base / f"{name}-{day.isoformat()}.jsonl"
+        if p.exists():
+            for line in p.read_text(encoding="utf-8").splitlines():
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if datetime.fromisoformat(rec["ts"]) >= since:
+                    out.append(rec)
+        day += timedelta(days=1)
+    return out
+
+
+def claude_api_errors(dirs: list[str], since: datetime) -> list[dict]:
+    """Claude Code's own failures: transcript lines it marks isApiErrorMessage.
+
+    Claude Code writes one only when its retries are used up; the retries
+    themselves ("attempt 7/9") are not in the transcript.
+    """
+    cutoff = since.timestamp()
+    out = []
+    for d in dirs:
+        for p in glob.glob(os.path.join(os.path.expanduser(d), "projects", "*", "*.jsonl")):
+            try:
+                if os.path.getmtime(p) < cutoff:
+                    continue
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if '"isApiErrorMessage":true' not in line:
+                            continue
+                        rec = parse_api_error(line)
+                        if rec and datetime.fromisoformat(rec["ts"]) >= since:
+                            rec["account_dir"] = os.path.basename(os.path.expanduser(d))
+                            out.append(rec)
+            except OSError:
+                continue
+    # The same message turns up in several files (resumed and forked sessions,
+    # account folders that share a projects tree); count it once.
+    seen, unique = set(), []
+    for r in sorted(out, key=lambda r: r["ts"]):
+        key = r.get("uuid") or (r["ts"], r["text"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(r)
+    return unique
+
+
+def parse_api_error(line: str) -> dict | None:
+    try:
+        o = json.loads(line)
+    except ValueError:
+        return None
+    content = (o.get("message") or {}).get("content") or []
+    text = next((b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"), "")
+    if not any(p in text for p in FAILURE_PATTERNS):
+        return None
+    ts = o.get("timestamp", "").replace("Z", "+00:00")
+    if not ts:
+        return None
+    kind = "refused" if "ECONNREFUSED" in text or "Connection refused" in text else \
+        "reset" if "ECONNRESET" in text or "Connection dropped" in text else \
+        "tls_error" if "certificate" in text.lower() else \
+        "timeout" if "timed out" in text else "stream_lost"
+    return {"ts": datetime.fromisoformat(ts).astimezone().isoformat(timespec="seconds"),
+            "kind": kind, "text": text[:160], "uuid": o.get("uuid")}
+
+
+def build_report(recs: list[dict], api_errors: list[dict], window: int = 120) -> dict:
+    probes = [r for r in recs if r.get("kind") == "probe"]
+    minutes = [r for r in recs if r.get("kind") == "minute"]
+    routes = [r for r in recs if r.get("kind") == "route"]
+    starts = [r for r in recs if r.get("kind") == "start"]
+    by = {}
+    for p in probes:
+        by.setdefault(p["result"], {}).setdefault(p["family"], 0)
+        by[p["result"]][p["family"]] += 1
+    ok = {}
+    for m in minutes:
+        for f, n in m["ok"].items():
+            ok[f] = ok.get(f, 0) + n
+    route_times = [datetime.fromisoformat(r["ts"]) for r in routes]
+
+    def near_route(ts: str) -> bool:
+        t = datetime.fromisoformat(ts)
+        return any(abs((t - rt).total_seconds()) <= window for rt in route_times)
+
+    refusals = [p for p in probes if p["result"] == "refused"]
+    probe_times = [datetime.fromisoformat(p["ts"]) for p in probes]
+    api_matched = [a for a in api_errors
+                   if any(abs((datetime.fromisoformat(a["ts"]) - t).total_seconds()) <= window
+                          for t in probe_times)]
+    return {
+        "from": recs[0]["ts"] if recs else None,
+        "to": recs[-1]["ts"] if recs else None,
+        "watcher_starts": len(starts),
+        "ok_probes": ok,
+        "failures": by,
+        "refusals": len(refusals),
+        "refusals_near_route_change": sum(1 for p in refusals if near_route(p["ts"])),
+        "refusal_connect_ms": sorted(p["connect_ms"] for p in refusals if p.get("connect_ms") is not None),
+        "refusal_loadavg_max": max((p["loadavg"][0] for p in refusals), default=None),
+        "route_changes": len(routes),
+        "claude_api_errors": {k: sum(1 for a in api_errors if a["kind"] == k)
+                              for k in sorted({a["kind"] for a in api_errors})},
+        "claude_api_errors_near_a_failed_probe": len(api_matched),
+        "claude_api_error_times": [a["ts"] for a in api_errors],
+        "failed_probe_times": [p["ts"] for p in probes],
+    }
+
+
+def cmd_report(args) -> int:
+    since = now_local() - parse_since(args.since)
+    recs = read_log(home(), args.name, since)
+    dirs = args.claude_dirs or sorted(glob.glob(os.path.expanduser("~/.claude*/")))
+    dirs = [d for d in dirs if os.path.isdir(os.path.join(os.path.expanduser(d), "projects"))]
+    rep = build_report(recs, claude_api_errors(dirs, since))
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        for k, v in rep.items():
+            print(f"{k}: {v}")
+    return 0
+
+
+# ---------------------------------------------------------------- selftest
+
+def selftest() -> int:
+    import tempfile
+    import unittest
+
+    class T(unittest.TestCase):
+        def test_classify(self):
+            self.assertEqual(classify(ConnectionRefusedError(61, "x")), "refused")
+            self.assertEqual(classify(socket.gaierror(8, "x")), "dns_failure")
+            self.assertEqual(classify(socket.timeout()), "timeout")
+            self.assertEqual(classify(ssl.SSLError(1, "x")), "tls_error")
+            self.assertEqual(classify(OSError(errno_mod.ENETUNREACH, "x")), "unreachable")
+            self.assertEqual(classify(ConnectionResetError(54, "x")), "reset")
+
+        def test_refused_probe_is_logged_in_full_ok_is_counted(self):
+            def refusing(family, addr, timeout):
+                if family == socket.AF_INET:
+                    raise ConnectionRefusedError(61, "Connection refused")
+                return FakeSock()
+            with tempfile.TemporaryDirectory() as d:
+                log = Log(Path(d), "t")
+                counter = MinuteCounter()
+                t = [datetime(2026, 12, 9, 12, 0, 5).astimezone()]
+                res = lambda h, p, f, s: [(f, s, 0, "", ("10.0.0.1", p) if f == socket.AF_INET else ("::1", p, 0, 0))]
+                prober = lambda h, p, fam: _probe_no_tls(h, p, fam, res, refusing)
+                net = lambda: {"v4": {"interface": "en0"}, "v6": {}, "wifi": {"link": "TRUE"}}
+                one_round("h", 443, log, counter, None, prober, net, lambda: t[0])
+                t[0] = t[0] + timedelta(minutes=1)
+                one_round("h", 443, log, counter, net(), prober,
+                          lambda: {"v4": {"interface": "en4"}, "v6": {}, "wifi": {}}, lambda: t[0])
+                lines = [json.loads(x) for x in log.path_for(t[0]).read_text().splitlines()]
+                kinds = [x["kind"] for x in lines]
+                self.assertEqual(kinds.count("probe"), 2)
+                self.assertEqual(kinds.count("minute"), 1)
+                self.assertEqual(kinds.count("route"), 1)
+                p = next(x for x in lines if x["kind"] == "probe")
+                self.assertEqual((p["family"], p["result"], p["address"]), ("v4", "refused", "10.0.0.1"))
+                m = next(x for x in lines if x["kind"] == "minute")
+                self.assertEqual(m["ok"], {"v6": 1})
+                rep = build_report(lines, [{"ts": p["ts"], "kind": "refused", "text": ""}])
+                self.assertEqual(rep["refusals"], 2)
+                self.assertEqual(rep["failures"], {"refused": {"v4": 2}})
+                self.assertEqual(rep["refusals_near_route_change"], 2)
+                self.assertEqual(rep["claude_api_errors_near_a_failed_probe"], 1)
+
+        def test_dns_failure(self):
+            def bad(*a):
+                raise socket.gaierror(8, "nodename nor servname provided")
+            r = probe_family("h", 443, "v4", resolver=bad)
+            self.assertEqual(r["result"], "dns_failure")
+
+        def test_parse_api_error(self):
+            line = json.dumps({"timestamp": "2026-12-08T19:19:08.838Z", "isApiErrorMessage": True,
+                               "message": {"content": [{"type": "text", "text":
+                                   "API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)"}]}})
+            r = parse_api_error(line)
+            self.assertEqual(r["kind"], "refused")
+            rate = json.dumps({"timestamp": "2026-12-08T19:19:08Z", "isApiErrorMessage": True,
+                               "message": {"content": [{"type": "text", "text": "You've hit your weekly limit"}]}})
+            self.assertIsNone(parse_api_error(rate))
+
+        def test_parse_route(self):
+            self.assertEqual(parse_route("   route to: default\n    gateway: 192.168.0.1\n  interface: en0\n"),
+                             {"gateway": "192.168.0.1", "interface": "en0"})
+
+    class FakeSock:
+        def close(self):
+            pass
+
+    def _probe_no_tls(h, p, fam, resolver, connector):
+        rec = {"family": fam, "address": None, "result": "ok", "connect_ms": None,
+               "tls_ms": None, "errno": None, "error": None}
+        try:
+            addr = resolver(h, p, FAMILIES[fam], socket.SOCK_STREAM)[0][4]
+            rec["address"] = addr[0]
+            connector(FAMILIES[fam], addr, 1).close()
+            rec["connect_ms"] = 1.0
+        except Exception as exc:  # noqa: BLE001
+            rec.update(result=classify(exc), error=str(exc), errno=getattr(exc, "errno", None))
+        return rec
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(T)
+    res = unittest.TextTestRunner(verbosity=1).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="net-watch", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("run", "probe", "report"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--host", default=DEFAULT_HOST)
+        sp.add_argument("--port", type=int, default=DEFAULT_PORT)
+        sp.add_argument("--name", default="anthropic")
+        if name == "run":
+            sp.add_argument("--interval", type=float, default=30.0)
+        if name in ("probe", "report"):
+            sp.add_argument("--json", action="store_true")
+        if name == "report":
+            sp.add_argument("--since", default="2h")
+            sp.add_argument("--claude-dirs", nargs="*")
+    sub.add_parser("selftest")
+    args = ap.parse_args(argv)
+    if args.cmd == "selftest":
+        return selftest()
+    return {"run": cmd_run, "probe": cmd_probe, "report": cmd_report}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
