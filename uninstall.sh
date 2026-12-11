@@ -87,7 +87,7 @@ if [ "$ALL_LABELS" = 1 ]; then
     labels+=("$(basename "$p" .plist)")
   done
 else
-  labels=("$LABEL_PREFIX" "$LABEL_PREFIX-procwatch" "$LABEL_PREFIX-prune")
+  labels=("$LABEL_PREFIX" "$LABEL_PREFIX-procwatch" "$LABEL_PREFIX-prune" "$LABEL_PREFIX-remote")
 fi
 
 # An agent only belongs to THIS install if it actually runs THIS executable.
