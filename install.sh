@@ -193,7 +193,7 @@ if [ "$WANT_AGENTS" = 1 ]; then
     [ -e "$old" ] || continue
     oldlabel="$(basename "$old" .plist)"
     case "$oldlabel" in
-      "$L_SNAP"|"$L_PROC"|"$L_PRUNE"|"$L_REMOTE") continue ;;
+      "$L_SNAP"|"$L_PROC"|"$L_PRUNE"|"$L_REMOTE"|"$LABEL_PREFIX-remote") continue ;;
     esac
     # Only supersede an agent that writes the SAME store. Two collectors on
     # two different stores are not a conflict; two on one store is, because
@@ -293,6 +293,8 @@ if [ "$WANT_AGENTS" = 1 ]; then
   else
     install_agent "$SRC/contrib/launchd/snapshot.plist.in"  "$L_SNAP"
     install_agent "$SRC/contrib/launchd/procwatch.plist.in" "$L_PROC"
+    # other machines' light samples (sysobs remote), pulled every 5 min; idle when none is added
+    install_agent "$SRC/contrib/launchd/remote.plist.in"    "$LABEL_PREFIX-remote"
   fi
   install_agent "$SRC/contrib/launchd/prune.plist.in"     "$L_PRUNE"
 
