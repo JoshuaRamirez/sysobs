@@ -179,6 +179,8 @@ if [ "$WANT_AGENTS" = 1 ]; then
   # substrate names its agents dev.substrate.<name>; names are at most 15 chars
   N_SNAP="sysobs"
   N_PROC="sysobs-proc"
+  N_REMOTE="sysobs-remote"   # pulls other machines' light samples (sysobs remote); idle when none is added
+  L_REMOTE="dev.substrate.$N_REMOTE"
   if [ "$WANT_SUB" = 1 ]; then
     L_SNAP="dev.substrate.$N_SNAP"
     L_PROC="dev.substrate.$N_PROC"
@@ -191,7 +193,7 @@ if [ "$WANT_AGENTS" = 1 ]; then
     [ -e "$old" ] || continue
     oldlabel="$(basename "$old" .plist)"
     case "$oldlabel" in
-      "$L_SNAP"|"$L_PROC"|"$L_PRUNE") continue ;;
+      "$L_SNAP"|"$L_PROC"|"$L_PRUNE"|"$L_REMOTE") continue ;;
     esac
     # Only supersede an agent that writes the SAME store. Two collectors on
     # two different stores are not a conflict; two on one store is, because
@@ -265,6 +267,13 @@ if [ "$WANT_AGENTS" = 1 ]; then
     run "$SUB" enable --name "$N_PROC" --role watcher --dir "$HOME" \
         --env "SYSOBS_HOME=$STORE" \
         -- "$PY" "$TARGET" procwatch --interval "$POLL" --quiet
+    # Other machines' light samples, pulled over SSH every five minutes (sysobs
+    # remote add puts a machine in; with none it only sleeps). Reads only: it
+    # writes $STORE/hosts/, never the store's tables, so it is no second writer.
+    if [ "$DRYRUN" = 0 ]; then unload_wait "$L_REMOTE"; fi
+    run "$SUB" enable --name "$N_REMOTE" --role sampler --dir "$HOME" \
+        --env "SYSOBS_HOME=$STORE" \
+        -- "$PY" "$TARGET" remote watch --interval 300
     # launchd starts a job with no ProcessType at base priority 20, under
     # everything at 31; nothing an unprivileged process does at run time lifts
     # that (thread QoS, taskpolicy tiers and the Darwin role were each

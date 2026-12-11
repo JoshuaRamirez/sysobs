@@ -189,21 +189,23 @@ class MinuteCounter:
         self.minute = None
         self.counts: dict[str, list[float]] = {}
 
-    def add(self, minute: str, fam: str, ms: float | None, log: Log) -> None:
-        self.roll(minute, log)
+    def add(self, minute: str, fam: str, ms: float | None, log: Log, dt: datetime | None = None) -> None:
+        self.roll(minute, log, dt)
         self.counts.setdefault(fam, []).append(ms or 0.0)
 
-    def roll(self, minute: str, log: Log) -> None:
+    def roll(self, minute: str, log: Log, dt: datetime | None = None) -> None:
+        # the flushed minute is written at the round's own time (dt), not the wall clock, so a
+        # round run with an injected clock writes into that clock's day file
         if self.minute is not None and minute != self.minute:
-            self.flush(log)
+            self.flush(log, dt)
         self.minute = minute
 
-    def flush(self, log: Log) -> None:
+    def flush(self, log: Log, dt: datetime | None = None) -> None:
         if self.minute and self.counts:
             log.write({"kind": "minute", "minute": self.minute,
                        "ok": {f: len(v) for f, v in sorted(self.counts.items())},
                        "connect_ms_mean": {f: round(sum(v) / len(v), 1)
-                                           for f, v in sorted(self.counts.items())}})
+                                           for f, v in sorted(self.counts.items())}}, dt)
         self.counts = {}
 
 
@@ -214,11 +216,11 @@ def one_round(host, port, log: Log, counter: MinuteCounter, last_net: dict | Non
     if last_net is not None and state != last_net:
         log.write({"kind": "route", "before": last_net, "after": state}, dt)
     minute = dt.strftime("%Y-%m-%dT%H:%M")
-    counter.roll(minute, log)
+    counter.roll(minute, log, dt)
     for fam in FAMILIES:
         rec = prober(host, port, fam)
         if rec["result"] == "ok":
-            counter.add(minute, fam, rec["connect_ms"], log)
+            counter.add(minute, fam, rec["connect_ms"], log, dt)
         else:
             rec = {"kind": "probe", "host": host, "port": port, **rec,
                    "loadavg": [round(x, 2) for x in os.getloadavg()],

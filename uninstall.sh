@@ -132,7 +132,7 @@ done
 # The sampler and procwatch run under substrate when install.sh found sub.
 SUB="${SYSOBS_SUB:-$(command -v sub 2>/dev/null || true)}"
 if [ "$WANT_AGENTS" = 1 ] && [ -n "$SUB" ]; then
-  for name in sysobs sysobs-proc; do
+  for name in sysobs sysobs-proc sysobs-remote; do
     [ -e "$AGENTS/dev.substrate.$name.plist" ] || continue
     # only the jobs that run THIS executable (a throwaway --prefix leaves the real ones)
     if [ "$FORCE" = 0 ] && ! grep -qF "<string>$TARGET</string>" "$AGENTS/dev.substrate.$name.plist"; then

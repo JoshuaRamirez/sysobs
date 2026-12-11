@@ -5,6 +5,12 @@ this project uses [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Added
+- `sysobs remote add|list|pull|watch`: another machine's light samples, pulled read-only over SSH (rsync) into
+  `hosts/<name>/light/`, each pull's outcome logged. `install.sh` adds the `sysobs-remote` job under substrate.
+- `sysobs light --host <name>`, and `--summary` (mean and peak %cpu and peak memory per command over the window).
+- `light` prints a stretch with no sample as a gap, before, between and after the samples.
+
 ## [0.4.0] — 2026-10-22
 
 The menu-bar app, and the repository made ready for public readers. Baseline
