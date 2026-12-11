@@ -2448,13 +2448,15 @@ def light_write(rec: dict) -> Path:
     return path
 
 
-def light_read(since: str = "", until: str = "9999") -> list[dict]:
+def light_read(since: str = "", until: str = "9999", root: Path = None) -> list[dict]:
     """Light samples with since <= ts <= until, oldest first. A torn last
-    member (a write cut off mid-way) ends that file's read, it does not fail it."""
+    member (a write cut off mid-way) ends that file's read, it does not fail it.
+    root is another machine's light folder (`sysobs remote`); this Mac's by default."""
     out = []
-    if not LIGHT.exists():
+    root = root or LIGHT
+    if not root.exists():
         return out
-    for path in sorted(LIGHT.glob("light-*.ndjson.gz")):
+    for path in sorted(root.glob("light-*.ndjson.gz")):
         day = path.name[6:14]
         if since and day < since[:10].replace("-", ""):
             continue
@@ -3269,9 +3271,192 @@ def cmd_watch(args) -> int:
     return 0
 
 
+# ============================================================ remote machines
+# Another machine's light samples, carried here so the same questions answer
+# about it. The other machine records itself (one sample a minute, in this
+# same light format, kept 30 days there); this Mac only reads them, by rsync
+# over SSH, into $SYSOBS_HOME/hosts/<name>/light/. A machine that is off is not
+# pulled and records nothing: its stretch reads as a gap. A Mac that could not
+# reach it catches up at the next pull, since the machine kept its own files.
+HOSTS = ROOT / "hosts"
+REMOTE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+REMOTE_KEEP_DAYS = 30
+
+
+def remote_dir(name: str) -> Path:
+    if not REMOTE_NAME.fullmatch(name or ""):
+        raise SystemExit(f"a remote machine's name is lower-case letters, digits and '-': {name!r}")
+    return HOSTS / name
+
+
+def remote_config(name: str) -> dict | None:
+    try:
+        return json.loads((remote_dir(name) / "remote.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def remote_names() -> list[str]:
+    if not HOSTS.exists():
+        return []
+    return sorted(d.name for d in HOSTS.iterdir() if (d / "remote.json").exists())
+
+
+def remote_last_pull(name: str) -> dict | None:
+    path = remote_dir(name) / "pulls.ndjson"
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, path.stat().st_size - 4096))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+        for line in reversed(lines):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return None
+
+
+def remote_last_ok(name: str) -> dict | None:
+    path = remote_dir(name) / "pulls.ndjson"
+    last = None
+    try:
+        for line in path.read_text().splitlines():
+            if '"outcome":"ok"' in line:
+                last = line
+    except OSError:
+        return None
+    try:
+        return json.loads(last) if last else None
+    except ValueError:
+        return None
+
+
+def remote_pull(name: str, timeout: int = 120) -> dict:
+    """One pull of one machine. Never raises: the outcome is the record,
+    appended to hosts/<name>/pulls.ndjson. ok, unreachable (SSH could not
+    connect: the machine is off or the route is down) or failed."""
+    cfg = remote_config(name)
+    d = remote_dir(name)
+    light = d / "light"
+    light.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    rec = {"ts": _iso_ms(t0), "host": name}
+    if not cfg or not cfg.get("ssh") or not cfg.get("path"):
+        rec.update(outcome="failed", reason="no remote.json with ssh and path")
+    else:
+        ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2"
+        src = f"{cfg['ssh']}:{cfg['path'].rstrip('/')}/"
+        cmd = ["rsync", "-rt", "--timeout=60", "--include=light-*.ndjson.gz", "--exclude=*",
+               "-e", ssh, src, str(light) + "/"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            rc, err = r.returncode, (r.stderr or "").strip()
+        except subprocess.TimeoutExpired:
+            rc, err = -1, f"timed out after {timeout}s"
+        except OSError as e:
+            rc, err = -2, str(e)
+        rec["rc"] = rc
+        if rc == 0:
+            rec["outcome"] = "ok"
+        elif rc == 255 or "Connection timed out" in err or "Operation timed out" in err \
+                or "Could not resolve" in err or "No route" in err or "Connection refused" in err:
+            rec["outcome"] = "unreachable"
+        else:
+            rec["outcome"] = "failed"
+        if rc != 0:
+            rec["reason"] = err.splitlines()[-1][:300] if err else f"rsync exit {rc}"
+    rec["ms"] = int((time.time() - t0) * 1000)
+    files = sorted(light.glob("light-*.ndjson.gz"))
+    rec["files"] = len(files)
+    if files:
+        newest = light_read(_iso_ms(time.time() - 2 * 86400), root=light)
+        rec["newest_sample"] = newest[-1]["ts"] if newest else None
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=REMOTE_KEEP_DAYS)).strftime("%Y%m%d")
+    for old in files:
+        if old.name[6:14] < cutoff:
+            old.unlink()
+    log = d / "pulls.ndjson"
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    try:
+        if log.stat().st_size > 4_000_000:                  # keep the newer half
+            lines = log.read_text().splitlines()
+            tmp = log.with_suffix(".tmp")
+            tmp.write_text("\n".join(lines[len(lines) // 2:]) + "\n")
+            os.replace(tmp, log)
+    except OSError:
+        pass
+    return rec
+
+
+def cmd_remote(args) -> int:
+    """sysobs remote add|list|pull|watch: other machines' light samples."""
+    if args.action == "add":
+        if not args.name or not args.ssh or not args.path:
+            print("sysobs remote add NAME --ssh user@host --path /var/lib/host-telemetry/light", file=sys.stderr)
+            return 2
+        d = remote_dir(args.name)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "remote.json").write_text(json.dumps({"ssh": args.ssh, "path": args.path,
+                                                   "added": _iso_ms(time.time())}, indent=2) + "\n")
+        print(f"added {args.name}: {args.ssh}:{args.path} -> {d / 'light'}")
+        return 0
+    names = [args.name] if args.name else remote_names()
+    if args.name and not remote_config(args.name):
+        print(f"no remote machine {args.name!r}", file=sys.stderr)
+        return 2
+    if args.action == "list":
+        out = []
+        for n in names:
+            cfg = remote_config(n) or {}
+            lp, ok = remote_last_pull(n), remote_last_ok(n)
+            out.append({"name": n, "ssh": cfg.get("ssh"), "path": cfg.get("path"),
+                        "last_pull": lp, "last_ok_pull": (ok or {}).get("ts"),
+                        "newest_sample": (lp or {}).get("newest_sample")})
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            for o in out:
+                lp = o["last_pull"] or {}
+                print(f"{o['name']:<24} {o['ssh']}:{o['path']}\n"
+                      f"  last pull {lp.get('ts', 'never')} {lp.get('outcome', '')}  last ok {o['last_ok_pull']}  "
+                      f"newest sample {o['newest_sample']}")
+        return 0
+    if args.action == "pull":
+        bad = 0
+        for n in names:
+            rec = remote_pull(n)
+            bad += rec["outcome"] != "ok"
+            print(json.dumps(rec) if args.json else
+                  f"{n}: {rec['outcome']} in {rec['ms']} ms, newest sample {rec.get('newest_sample')}"
+                  + (f"  ({rec['reason']})" if rec.get("reason") else ""))
+        return 1 if bad else 0
+    if args.action == "watch":
+        # Long-running, like watch: one pull of every machine per tick. A pull
+        # that fails is recorded and the loop goes on.
+        while True:
+            t0 = time.time()
+            for n in remote_names():
+                rec = remote_pull(n)
+                print(f"{rec['ts']} {n}: {rec['outcome']} {rec['ms']} ms newest {rec.get('newest_sample')}", flush=True)
+            time.sleep(max(5, args.interval - (time.time() - t0)))
+    return 2
+
+
 def cmd_light(args) -> int:
     """The light samples: one ps per tick, kept even when the full snapshot
-    could not finish. --at picks the sample nearest a time."""
+    could not finish. --at picks the sample nearest a time. --host reads another
+    machine's samples, pulled here by `sysobs remote pull`. A stretch with no
+    sample is printed as a gap, never left out silently."""
+    root = None
+    if getattr(args, "host", ""):
+        root = remote_dir(args.host) / "light"
+        if not remote_config(args.host):
+            print(f"no remote machine {args.host!r}; `sysobs remote list` shows them", file=sys.stderr)
+            return 2
+    window = None
     if args.at:
         at = _parse_when(args.at)
         if not at:
@@ -3279,7 +3464,7 @@ def cmd_light(args) -> int:
                   file=sys.stderr)
             return 2
         pad = timedelta(minutes=30)
-        rows = light_read(_iso_ms((at - pad).timestamp()), _iso_ms((at + pad).timestamp()))
+        rows = light_read(_iso_ms((at - pad).timestamp()), _iso_ms((at + pad).timestamp()), root)
         target = _iso_ms(at.timestamp())
         rows = sorted(rows, key=lambda r: abs(datetime.fromisoformat(r["ts"].replace("Z", "+00:00"))
                                               - at))[:1]
@@ -3292,30 +3477,169 @@ def cmd_light(args) -> int:
             print("--since wants 30m, 2h, 1d", file=sys.stderr)
             return 2
         secs = int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
-        rows = light_read(_iso_ms(time.time() - secs))
+        now = time.time()
+        window = (now - secs, now)
+        rows = light_read(_iso_ms(now - secs), root=root)
     key = {"cpu": 2, "rss": 3}[args.by]
     out = []
     for r in rows:
         procs = sorted(r.get("procs", []), key=lambda p: p[key] if isinstance(p[key], (int, float)) else 0,
                        reverse=True)
         cpu_total = sum(p[2] for p in r.get("procs", []) if isinstance(p[2], (int, float)))
-        out.append({"ts": r["ts"], "load": r.get("load"), "cores": r.get("cores"),
-                    "status": r.get("status"), "boost": r.get("boost", ""),
-                    "processes": len(r.get("procs", [])), "cpu_pct_total": round(cpu_total, 1),
-                    "top": [dict(zip(LIGHT_FIELDS, p)) for p in procs[:args.limit]]})
+        o = {"ts": r["ts"], "load": r.get("load"), "cores": r.get("cores"),
+             "status": r.get("status"), "boost": r.get("boost", ""),
+             "processes": len(r.get("procs", [])), "cpu_pct_total": round(cpu_total, 1),
+             "top": [dict(zip(LIGHT_FIELDS, p)) for p in procs[:args.limit]]}
+        for k in ("host", "cpu_busy_pct", "mem", "interval_s", "note"):
+            if r.get(k) not in (None, "") and (k != "note" or root):
+                o[k] = r[k]
+        out.append(o)
+    gaps = light_gaps([o["ts"] for o in out], window, rows) if window else []
+    last_pull = remote_last_pull(args.host) if root else None
     if args.json:
-        print(json.dumps(out, indent=2))
+        doc = {"samples": out, "gaps": gaps}
+        if root:
+            doc["host"] = args.host
+            doc["last_pull"] = last_pull
+        if getattr(args, "summary", False):
+            doc["summary"] = light_summary(rows, args.by, args.limit)
+        # this Mac's plain --json stays the list it always was; --host and --summary are new shapes
+        print(json.dumps(doc if (root or getattr(args, "summary", False)) else out, indent=2))
+        return 0
+    if root:
+        lp = last_pull or {}
+        print(f"machine {args.host}; last pull {lp.get('ts', 'never')} {lp.get('outcome', '')}".rstrip())
+    if getattr(args, "summary", False):
+        light_print_summary(light_summary(rows, args.by, args.limit), gaps, args.by)
         return 0
     if not out:
         print("no light samples in that window")
+        for g in gaps:
+            print(f"  ~ gap {g['from']} to {g['to']} ({_dur(g['seconds'])}): no samples ({g['why']})")
         return 0
+    gap_at = {g["after"]: g for g in gaps if g.get("after")}
+    for g in gaps:
+        if not g.get("after"):
+            print(f"  ~ gap {g['from']} to {g['to']} ({_dur(g['seconds'])}): no samples ({g['why']})")
+            break
     for r in out:
+        extra = ""
+        if r.get("cpu_busy_pct") is not None:
+            extra += f"  busy {r['cpu_busy_pct']}% of {r.get('cores')} cores"
+        mem = r.get("mem") or {}
+        if mem.get("total_kb") and mem.get("available_kb") is not None:
+            extra += f"  mem {human((mem['total_kb'] - mem['available_kb']) * 1024)} used of {human(mem['total_kb'] * 1024)}"
         print(f"{r['ts']}  load {' '.join(str(x) for x in r['load'] or [])}  "
-              f"{r['processes']} processes  cpu {r['cpu_pct_total']}% total  {r['status']}")
+              f"{r['processes']} processes  cpu {r['cpu_pct_total']}% total{extra}  {r['status']}")
         for p in r["top"]:
             rss = human((p["rss_kb"] or 0) * 1024) if isinstance(p["rss_kb"], int) else "?"
             print(f"  {p['pid']:>7} {p['cpu_pct']:>6}% {rss:>8}  {_short_command(p['command'])[:110]}")
+        g = gap_at.get(r["ts"])
+        if g:
+            print(f"  ~ gap {g['from']} to {g['to']} ({_dur(g['seconds'])}): no samples ({g['why']})")
     return 0
+
+
+def _dur(secs: float) -> str:
+    secs = int(secs)
+    if secs >= 3600:
+        return f"{secs // 3600}h{secs % 3600 // 60:02d}m"
+    if secs >= 60:
+        return f"{secs // 60}m{secs % 60:02d}s"
+    return f"{secs}s"
+
+
+def _epoch(ts: str) -> float:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+
+def light_gaps(stamps: list, window: tuple, rows: list) -> list[dict]:
+    """The stretches of the window with no sample: before the first, between
+    two, after the last. A stretch counts when it is longer than two and a half
+    of the machine's own interval (the samples' interval_s, else the median
+    spacing, else five minutes) and longer than 90 s."""
+    ws, we = window
+    t = [_epoch(s) for s in stamps]
+    iv = [r.get("interval_s") for r in rows if isinstance(r.get("interval_s"), (int, float))]
+    if iv:
+        step = sorted(iv)[len(iv) // 2]
+    elif len(t) > 2:
+        d = sorted(b - a for a, b in zip(t, t[1:]))
+        step = d[len(d) // 2]
+    else:
+        step = 300.0
+    limit = max(2.5 * step, 90.0)
+    gaps = []
+    if not t:
+        return [{"from": _iso_ms(ws), "to": _iso_ms(we), "seconds": round(we - ws), "after": None,
+                 "why": "the machine was off, or its samples have not been pulled"}]
+    if t[0] - ws > limit:
+        gaps.append({"from": _iso_ms(ws), "to": stamps[0], "seconds": round(t[0] - ws), "after": None,
+                     "why": "before the first sample in the window"})
+    for a, b, sa, sb in zip(t, t[1:], stamps, stamps[1:]):
+        if b - a > limit:
+            gaps.append({"from": sa, "to": sb, "seconds": round(b - a), "after": sa,
+                         "why": "the machine was off or not sampling"})
+    if we - t[-1] > limit:
+        gaps.append({"from": stamps[-1], "to": _iso_ms(we), "seconds": round(we - t[-1]), "after": stamps[-1],
+                     "why": "since the last sample: the machine is off, or not pulled yet"})
+    return gaps
+
+
+def light_summary(rows: list, by: str, limit: int) -> dict:
+    """What loaded the machine over the window: per command (its short form),
+    the mean %cpu over the samples in the window (a sample it was absent from
+    counts 0), its peak %cpu and its peak memory; plus the machine's mean and
+    peak load and busy share."""
+    n = len(rows)
+    agg = {}
+    for r in rows:
+        seen = {}
+        for p in r.get("procs", []):
+            c = _short_command(p[5] or "")[:110]
+            s = seen.setdefault(c, [0.0, 0, 0])
+            s[0] += p[2] if isinstance(p[2], (int, float)) else 0
+            s[1] = max(s[1], p[3] if isinstance(p[3], int) else 0)
+            s[2] += 1
+        for c, (cpu, rss, cnt) in seen.items():
+            a = agg.setdefault(c, {"command": c, "cpu_sum": 0.0, "cpu_peak": 0.0, "rss_peak_kb": 0, "samples": 0})
+            a["cpu_sum"] += cpu
+            a["cpu_peak"] = max(a["cpu_peak"], cpu)
+            a["rss_peak_kb"] = max(a["rss_peak_kb"], rss)
+            a["samples"] += 1
+    procs = []
+    for a in agg.values():
+        procs.append({"command": a["command"], "cpu_mean": round(a["cpu_sum"] / n, 1) if n else 0,
+                      "cpu_peak": round(a["cpu_peak"], 1), "rss_peak_kb": a["rss_peak_kb"],
+                      "samples": a["samples"]})
+    k = "cpu_mean" if by == "cpu" else "rss_peak_kb"
+    procs.sort(key=lambda x: x[k], reverse=True)
+    loads = [r["load"][0] for r in rows if r.get("load")]
+    busy = [r["cpu_busy_pct"] for r in rows if isinstance(r.get("cpu_busy_pct"), (int, float))]
+    return {"samples": n, "first": rows[0]["ts"] if rows else None, "last": rows[-1]["ts"] if rows else None,
+            "cores": rows[-1].get("cores") if rows else None,
+            "load_mean": round(sum(loads) / len(loads), 2) if loads else None,
+            "load_peak": max(loads) if loads else None,
+            "busy_mean_pct": round(sum(busy) / len(busy), 1) if busy else None,
+            "busy_peak_pct": max(busy) if busy else None,
+            "top": procs[:limit]}
+
+
+def light_print_summary(s: dict, gaps: list, by: str) -> None:
+    if not s["samples"]:
+        print("no light samples in that window")
+    else:
+        line = (f"{s['samples']} samples {s['first']} to {s['last']}  load mean {s['load_mean']} "
+                f"peak {s['load_peak']} on {s['cores']} cores")
+        if s["busy_mean_pct"] is not None:
+            line += f"  busy mean {s['busy_mean_pct']}% peak {s['busy_peak_pct']}%"
+        print(line)
+        print(f"  {'mean%':>7} {'peak%':>7} {'peak mem':>9} {'seen':>5}  command")
+        for p in s["top"]:
+            print(f"  {p['cpu_mean']:>7} {p['cpu_peak']:>7} {human(p['rss_peak_kb'] * 1024):>9} "
+                  f"{p['samples']:>5}  {p['command']}")
+    for g in gaps:
+        print(f"  ~ gap {g['from']} to {g['to']} ({_dur(g['seconds'])}): no samples ({g['why']})")
 
 
 def _short_command(cmd: str) -> str:
@@ -3579,7 +3903,18 @@ def main(argv=None) -> int:
     sp.add_argument("--at", default="", help="the sample nearest 13:50 (local) or an ISO time")
     sp.add_argument("--by", choices=("cpu", "rss"), default="cpu")
     sp.add_argument("-n", "--limit", type=int, default=10, help="processes per sample")
+    sp.add_argument("--host", default="", help="another machine's samples (sysobs remote list)")
+    sp.add_argument("--summary", action="store_true",
+                    help="one table for the window: mean and peak %%cpu and peak memory per command")
     sp.set_defaults(fn=cmd_light)
+
+    sp = common(sub.add_parser("remote", help="other machines' light samples, pulled over SSH"))
+    sp.add_argument("action", choices=("add", "list", "pull", "watch"))
+    sp.add_argument("name", nargs="?", default="")
+    sp.add_argument("--ssh", default="", help="add: user@host")
+    sp.add_argument("--path", default="", help="add: the folder of light-*.ndjson.gz on that machine")
+    sp.add_argument("--interval", type=int, default=300, help="watch: seconds between pulls")
+    sp.set_defaults(fn=cmd_remote)
 
     sp = common(sub.add_parser("events", help="process starts/exits between snapshots"))
     sp.add_argument("--since", default="1h", help="30m, 2h, 1d (default 1h)")

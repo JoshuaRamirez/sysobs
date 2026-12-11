@@ -460,6 +460,7 @@ each is useful without the others:
 | `sysobs` (substrate) or `local.sysobs` | `sub enable` or `contrib/launchd/snapshot.plist.in` | a light sample and a snapshot every 5 min; the snapshot is the **only writer** of the tables and folds in procwatch's spool |
 | `sysobs-proc` (substrate) or `local.sysobs-procwatch` | `sub enable` or `contrib/launchd/procwatch.plist.in` | the always-on start/exit recorder; restarted if it exits |
 | `local.sysobs-prune` | `contrib/launchd/prune.plist.in` | weekly `prune --days 14 --go` |
+| `sysobs-remote` (substrate only) | `sub enable` | every 5 min, `remote watch` pulls each added machine's light samples over SSH; it sleeps when none is added |
 
 Install any subset by hand if you want fewer: render the template you want,
 `launchctl bootstrap` it, and skip the rest. `./install.sh --no-agents`
@@ -470,6 +471,32 @@ installer also writes descriptors from `contrib/svc/*.json.in`, so
 `svc show sysobs`, `svc logs sysobs-procwatch` and `svc health` work. That is
 local convenience, not a dependency — it is skipped silently when `svc` is
 absent.
+
+## Other machines
+
+`light` can answer for another machine too, a Linux server say, when that
+machine records itself in the same light format (one gzip member per sample in
+`light-<UTC day>.ndjson.gz`: `ts`, `load`, `cores`, `fields`, `procs`, and
+optionally `host`, `mem`, `cpu_busy_pct` and `interval_s`). This Mac only
+reads: `sysobs remote` copies those files with rsync over SSH into
+`$SYSOBS_HOME/hosts/<name>/light/` and logs each pull's outcome (`ok`,
+`unreachable`, `failed`) in `hosts/<name>/pulls.ndjson`. Nothing listens on the
+other machine, and a pull the Mac misses is caught up at the next one, because
+the machine keeps its own files.
+
+```
+sysobs remote add vm-01 --ssh dev@vm-01 --path /var/lib/host-telemetry/light
+sysobs remote pull vm-01            # once; `remote watch` does it every 5 min
+sysobs remote list                  # last pull, last good pull, newest sample
+sysobs light --host vm-01 --since 1h -n 5
+sysobs light --host vm-01 --since 1h --summary   # what loaded it over the hour
+```
+
+A machine that was off has no samples, and `light` prints that stretch as a
+gap (`~ gap 03:10 to 07:42 (4h32m): no samples`), never as an idle machine.
+`--summary` gives one table for the window: per command, the mean %cpu over
+every sample (a sample it was absent from counts 0), its peak %cpu and its peak
+memory, with the machine's mean and peak load and busy share.
 
 ## What it costs, and rolling retention
 
