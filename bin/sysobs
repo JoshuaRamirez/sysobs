@@ -51,6 +51,7 @@ import struct
 import subprocess
 import sys
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -2467,11 +2468,14 @@ def light_read(since: str = "", until: str = "9999", root: Path = None) -> list[
                 for line in fh:
                     try:
                         r = json.loads(line)
-                    except json.JSONDecodeError:
+                    except ValueError:
                         continue
-                    if since <= r.get("ts", "") <= until:
+                    # another machine's file is read too: skip anything that is not a sample
+                    if not isinstance(r, dict) or not isinstance(r.get("ts"), str):
+                        continue
+                    if since <= r["ts"] <= until:
                         out.append(r)
-        except (EOFError, OSError):
+        except (EOFError, OSError, zlib.error):
             pass
     out.sort(key=lambda r: r.get("ts", ""))
     return out
@@ -3371,8 +3375,18 @@ def remote_pull(name: str, timeout: int = 120) -> dict:
     files = sorted(light.glob("light-*.ndjson.gz"))
     rec["files"] = len(files)
     if files:
-        newest = light_read(_iso_ms(time.time() - 2 * 86400), root=light)
-        rec["newest_sample"] = newest[-1]["ts"] if newest else None
+        try:
+            newest = light_read(_iso_ms(time.time() - 2 * 86400), root=light)
+            rec["newest_sample"] = newest[-1]["ts"] if newest else None
+        except Exception as e:                                  # a bad file is recorded, never fatal
+            rec["newest_sample"] = None
+            rec["read_error"] = f"{type(e).__name__}: {e}"[:200]
+    for tmp in light.glob(".light-*"):                          # an rsync killed mid-copy leaves its temp file
+        try:
+            if time.time() - tmp.stat().st_mtime > 3600:
+                tmp.unlink()
+        except OSError:
+            pass
     cutoff = (datetime.now(timezone.utc) - timedelta(days=REMOTE_KEEP_DAYS)).strftime("%Y%m%d")
     for old in files:
         if old.name[6:14] < cutoff:
@@ -3599,7 +3613,7 @@ def light_summary(rows: list, by: str, limit: int) -> dict:
             c = _short_command(p[5] or "")[:110]
             s = seen.setdefault(c, [0.0, 0, 0])
             s[0] += p[2] if isinstance(p[2], (int, float)) else 0
-            s[1] = max(s[1], p[3] if isinstance(p[3], int) else 0)
+            s[1] += p[3] if isinstance(p[3], int) else 0       # memory of every process of the command, as cpu is
             s[2] += 1
         for c, (cpu, rss, cnt) in seen.items():
             a = agg.setdefault(c, {"command": c, "cpu_sum": 0.0, "cpu_peak": 0.0, "rss_peak_kb": 0, "samples": 0})
@@ -3634,7 +3648,7 @@ def light_print_summary(s: dict, gaps: list, by: str) -> None:
         if s["busy_mean_pct"] is not None:
             line += f"  busy mean {s['busy_mean_pct']}% peak {s['busy_peak_pct']}%"
         print(line)
-        print(f"  {'mean%':>7} {'peak%':>7} {'peak mem':>9} {'seen':>5}  command")
+        print(f"  {'mean%':>7} {'peak%':>7} {'peak mem':>9} {'seen':>5}  command (all its processes together)")
         for p in s["top"]:
             print(f"  {p['cpu_mean']:>7} {p['cpu_peak']:>7} {human(p['rss_peak_kb'] * 1024):>9} "
                   f"{p['samples']:>5}  {p['command']}")

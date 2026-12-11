@@ -96,6 +96,17 @@ class RemoteLight(unittest.TestCase):
         self.assertEqual(m.remote_last_pull("nowhere")["ts"], r["ts"])
         self.assertIsNone(m.remote_last_ok("nowhere"))
 
+    def test_bad_files_are_skipped_not_fatal(self):
+        m = self.m
+        light = m.remote_dir("vm-y") / "light"
+        light.mkdir(parents=True)
+        t = time.time() - 30
+        day = time.strftime("%Y%m%d", time.gmtime(t))
+        (light / f"light-{day}.ndjson.gz").write_bytes(
+            gzip.compress(b"null\n5\n{\"ts\": 7}\n" + (json.dumps(rec(m, t, [])) + "\n").encode()))
+        (light / "light-20000101.ndjson.gz").write_bytes(b"\x1f\x8b\x08\x00" + b"\xff" * 40)   # corrupt deflate
+        self.assertEqual(len(m.light_read("", root=light)), 1)
+
     def test_bad_names_refused(self):
         for bad in ("", "../x", "Vm", "a/b"):
             with self.assertRaises(SystemExit):
