@@ -17,7 +17,7 @@
   late is recorded at recovery as `stall`, `sleep`, `clock-change`, and at
   start `restart` or `detector-down`; the window server starting again is
   `ui-restart`; new system watchdog, hang, spin and panic reports are logged
-  once each. `stalls/` beside the store, about 8 KB a day.
+  once each. The recovery `ps` and the report reading run off the loop. `stalls/` beside the store, about 8 KB a day.
 
 ## Reading
 

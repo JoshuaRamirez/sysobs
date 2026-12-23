@@ -46,7 +46,10 @@ one's rows. Consequences:
 - The stall detector (`Heartbeat`, inside procwatch's loop) writes only
   `stalls/`, beside the store like `light/`. Every heartbeat call goes through
   `Heartbeat.guard()`: it must never be the reason procwatch stops. Nothing per
-  beat but clock reads; a `ps` only at recovery from a stall.
+  beat but clock reads. Nothing slow on the loop: the recovery `ps` and the
+  report scan are threads, and the beat clock is never reset across them (a
+  reset there hid every stall that overlapped a scan). Test fixtures hold
+  invented dates, pids and hosts only: the repository is public.
 - Before any in-place migration of existing CSVs, **stop the agent** or write
   through the tool under the lock. A previous migration ran while the agent
   was executing the same script mid-edit and produced a few hundred

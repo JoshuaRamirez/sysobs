@@ -410,14 +410,16 @@ file write and no `fsync` per beat. A pass more than 5 s late (`--late`,
 | class | what the clocks showed |
 |---|---|
 | `stall` | the awake clock itself jumped: the Mac was awake and procwatch was not run |
-| `sleep` | the continuous clock ran ahead of the awake clock (and `kern.waketime` agrees) |
+| `sleep` | the continuous clock ran ahead of the awake clock by 1 s or more; if the beat was also more than 5 s late by the awake clock, a `stall` row is written beside it |
 | `clock-change` | only the wall clock moved |
 | `restart` | at start, the boot session (`kern.bootsessionuuid`) differs from the last beat's; says whether a clean stop was recorded |
 | `detector-down` | at start, same boot session: procwatch itself was not running |
 
 A stall record is written once, at recovery, with one `ps` (a light sample,
 at most one a minute): start, end, seconds late, load, process count and the
-five heaviest processes by CPU.
+five heaviest processes by CPU. That `ps` runs in a thread of its own with a
+5 s timeout, so it never holds the loop or a SIGTERM; when it does not answer,
+the record is written without the process list and says so (`sample_error`).
 
 **The system's own reports.** macOS already checks that the window server
 answers (`watchdogd`, a check-in about every 10 s) and writes a report when it
@@ -433,11 +435,16 @@ an admin account) as evidence:
 | `panic`, `reset` | a kernel panic report, a reset counter |
 
 procwatch looks at the two folders' modification times every five minutes and
-logs each new report once, so the evidence outlives the system's own cleanup.
+logs each new report once (in a thread of its own; a beat that falls due
+meanwhile is still measured), so the evidence outlives the system's own
+cleanup. The host name that the system puts in a report's file name is left
+out of the log. Two reports of one event (a spin report and the crash report
+that follows it) are listed as one row. `SYSOBS_REPORT_DIRS` (`:`-separated)
+replaces the two folders.
 procwatch also records `ui-restart` when the window server starts again while
-the Mac stays up. This is the source that sees a frozen user interface: the
-freeze of 21 Dec 2026 left every five-minute sample on time, and the
-watchdog's report gives the unresponsive thread and the 40 s without a
+the Mac stays up. This is the source that sees a frozen user interface: such
+a freeze can leave every beat and every five-minute sample on time, and the
+watchdog's report gives the unresponsive thread and the seconds without a
 check-in. sysobs has no probe of its own for this: a probe that calls the
 window server blocks when the server hangs, and whether it reports that
 reliably could not be shown without freezing a window server.
@@ -446,12 +453,17 @@ reliably could not be shown without freezing a window server.
 `restart` when launchd's start time changed, a `sleep` when the power log
 (`pmset -g log`, read only when a gap needs it) has one in the gap,
 `detector-down` when the sampler itself was restarted, a `stall` otherwise; a
-window server replaced between two samples is a `ui-restart`. A wall-clock
-change cannot be told from samples.
+window server replaced between two samples is a `ui-restart`. A gap from
+before the power log begins (the log keeps about a week), or with a power log
+that cannot be read, is `unknown`, never `stall`: a sleep cannot be ruled
+out. A wall-clock change cannot be told from samples.
 
-**What it costs.** Measured on a Mac16,5 at a 1 s beat: about 1 µs of CPU a
-beat (under 0.1 s of CPU a day), against procwatch's own poll at 0.3 to 0.4%
-of one core; reading the report folders at start is one pass of about 0.15 s.
+**What it costs.** Measured on one Apple silicon laptop at a 1 s beat: about
+1 µs of CPU a beat (under 0.1 s of CPU a day), against procwatch's own poll at
+0.3 to 0.4% of one core. Reading the report folders at start is one pass, off
+the loop, of 0.1 to 0.7 s depending on how many reports the folders hold.
+`--backfill` reads `pmset -g log` when a gap needs it: 5 to 11 s for a 43 MB
+log.
 On disk, in `stalls/` beside the store: `beat.json`, 512 bytes rewritten in
 place every 10 s (it never grows); `beats.ndjson`, one line of the lateness
 distribution an hour, about 8 KB a day; `stalls.ndjson`, one record per gap

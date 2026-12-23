@@ -9,10 +9,12 @@ this project uses [Semantic Versioning](https://semver.org).
 - **Freeze (stall) detection.** `sysobs stalls [--since 7d] [--backfill] [--all] [--class C] [--beats] [--json]`.
   procwatch's loop is now also a heartbeat: three clock reads a pass (wall, awake, continuous); a pass over 5 s
   late (`procwatch --late`, `SYSOBS_STALL_LATE`) is written once, at recovery, as `stall` (with load and the five
-  heaviest processes from one `ps`), `sleep` or `clock-change`; at start a new boot session is a `restart` (clean
+  heaviest processes from one `ps`, run off the loop with a 5 s timeout), `sleep` (and a `stall` beside it when
+  the beat was also late by the awake clock) or `clock-change`; at start a new boot session is a `restart` (clean
   stop recorded or not) and the same one is `detector-down`. The system's watchdog, hang, spin and panic reports
   are read as evidence (`ui-freeze`, `watchdog`, `app-hang`, `spin`, `panic`, `reset`), and the window server
-  starting again is `ui-restart`. `--backfill` classifies the gaps in the light samples already on disk.
+  starting again is `ui-restart`. `--backfill` classifies the gaps in the light samples already on disk; a gap
+  that the power log does not reach is `unknown`. Report names are stored without the host name.
   Data in `stalls/` beside the store: `beat.json` (512 bytes, in place), `beats.ndjson` (the lateness
   distribution, a line an hour, about 8 KB a day), `stalls.ndjson`. `procwatch --no-heartbeat` or
   `SYSOBS_HEARTBEAT=0` turns it off.
