@@ -17,6 +17,7 @@ flattening it would repeat a volume UUID and mount point across ~18k files.
     sysobs light [--since 1h | --at 13:50] [--by cpu|rss]   the cheap per-tick samples
     sysobs procwatch [--interval 0.1]           record every start/exit, live
     sysobs events [--since 1h] [--match java]   what started and stopped
+    sysobs stalls [--since 7d] [--backfill]     freezes, and the gaps that are not
     sysobs list [--json]                        snapshots on record
     sysobs show <snapshot|latest> [--json]      one snapshot, resolved
     sysobs top <snapshot|latest> [--by cpu|rss|net|files|sockets]
@@ -2693,17 +2694,54 @@ def cmd_procwatch(args) -> int:
     if not args.quiet:
         print(f"procwatch: {n} processes already live, polling every "
               f"{args.interval}s -> {spool_path()}", flush=True)
+    # The loop is also the heartbeat (see "stalls"): three clock reads a pass.
+    beat = None
+    if not getattr(args, "no_heartbeat", False) and os.environ.get("SYSOBS_HEARTBEAT", "1").strip() != "0":
+        beat = Heartbeat(args.interval, late=getattr(args, "late", None))
+        beat.guard(beat.start)
+    stop = {"now": False}
+
+    def on_term(signum, frame):
+        # launchd ends the job with SIGTERM at logout and shutdown. Mark the
+        # last beat as a clean stop here, at once; the loop then leaves at
+        # its next pass and writes what it holds.
+        stop["now"] = True
+        if beat:
+            beat.guard(beat.mark_stopped)
+    import signal
+    try:
+        was = signal.signal(signal.SIGTERM, on_term)
+    except (ValueError, OSError):               # not the main thread: no handler, as before
+        was = None
+    try:
+        return _procwatch_loop(args, watch, beat, stop)
+    finally:
+        if was is not None:
+            signal.signal(signal.SIGTERM, was)
+
+
+def _procwatch_loop(args, watch: ProcWatch, beat, stop: dict) -> int:
     buffer: list[dict] = []
     last_flush = last_load = time.time()
     deadline = time.time() + args.seconds if args.seconds else None
     while True:
         time.sleep(args.interval)
+        if stop["now"]:
+            spool_write(buffer)
+            if beat:
+                beat.guard(beat.stop)
+            return 0
+        if beat:
+            beat.guard(beat.beat)
         if not BOOST["active"] and time.time() - last_load >= PROCWATCH_LOAD_EVERY:
             last_load = time.time()
             if raise_priority()["active"]:
                 print(f"procwatch: {boost_text()}", file=sys.stderr, flush=True)
         try:
-            buffer += watch.tick()
+            events = watch.tick()
+            buffer += events
+            if beat and events:
+                beat.guard(beat.note_events, events)
         except Exception as e:                # noqa: BLE001 — never die silently
             print(f"procwatch: tick failed: {e}", file=sys.stderr, flush=True)
         now = time.time()
@@ -2716,7 +2754,765 @@ def cmd_procwatch(args) -> int:
             buffer, last_flush = [], now
         if deadline and now >= deadline:
             spool_write(buffer)
+            if beat:
+                beat.guard(beat.stop)
             return 0
+
+
+# ============================================================ stalls
+# His 12-22 23:19: "is syobs detecting my recent computer freezing up". It was
+# not: a sample every five minutes cannot see a freeze of seconds to minutes.
+#
+# Three sources, one list (`sysobs stalls`):
+#
+#   heartbeat  procwatch's own loop is the beat. Each pass reads three clocks
+#              (wall, awake, continuous) and nothing else. A pass that comes
+#              more than STALL_LATE seconds late is a gap, and the three
+#              clocks say which kind: the continuous clock ran ahead of the
+#              awake clock (sleep), the awake clock itself jumped (stall), or
+#              only the wall clock moved (clock-change). A new boot session at
+#              start is a restart. The record is written at recovery, once.
+#   report     the system's own watchdog already checks that the window server
+#              answers, and writes a report when it does not. Those reports,
+#              the hang and spin reports and the panic reports are read as
+#              evidence. This is the only source that sees a freeze of the
+#              user interface while the kernel still schedules: the 12-21
+#              freeze left every beat on time.
+#   backfill   the light samples already on disk, reread: a gap, a changed
+#              boot time (launchd's age) or a replaced window server.
+#
+# Like the light samples, all of it lives beside the store, in stalls/, and
+# never needs the store lock.
+STALLS = ROOT / "stalls"
+STALL_LOG = "stalls.ndjson"            # one record per gap or report, written when it is known
+BEAT_STATE = "beat.json"               # the last beat, rewritten in place: it never grows
+BEAT_LOG = "beats.ndjson"              # the lateness distribution, one line an hour
+BEAT_STATE_BYTES = 512
+BEAT_STATE_EVERY = 10.0                # seconds between rewrites of the last-beat file
+BEAT_LOG_EVERY = 3600.0                # seconds between lines of the lateness distribution
+STALL_ROTATE_BYTES = 512 * 1024        # a log past this becomes <name>.1, replacing the last one
+STALL_SLEEP_MIN = 1.0                  # the continuous clock ahead of the awake clock by this: asleep
+STALL_CLOCK_STEP = 2.0                 # the wall clock off the continuous clock by this: stepped
+STALL_SAMPLE_EVERY = 60.0              # at most one `ps` at recovery per this many seconds
+STALL_REPORTS_EVERY = 300.0            # seconds between looks at the report folders' mtimes
+STALL_BACKFILL_LATE = 60.0             # a light sample this late is a gap worth classifying
+STALL_TOP = 5
+BEAT_BUCKETS_MS = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000)
+STALL_CLASSES = ("stall", "sleep", "restart", "clock-change", "detector-down",
+                 "ui-freeze", "ui-restart", "watchdog", "app-hang", "spin", "panic", "reset")
+REPORT_DIRS = (Path("/Library/Logs/DiagnosticReports"), HOME / "Library/Logs/DiagnosticReports")
+WINDOW_SERVER = "WindowServer"
+try:
+    STALL_LATE = float(os.environ.get("SYSOBS_STALL_LATE", "") or 5)
+except ValueError:
+    STALL_LATE = 5.0
+
+
+def stall_clocks() -> tuple[float, float, float]:
+    """(wall, awake, continuous) seconds. The awake clock stops while the Mac
+    sleeps (CLOCK_UPTIME_RAW, mach_absolute_time); the continuous clock does
+    not (CLOCK_MONOTONIC_RAW, mach_continuous_time); neither follows a change
+    of the wall clock. A seam: the tests inject their own."""
+    awake = time.clock_gettime(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
+    cont = time.clock_gettime(getattr(time, "CLOCK_MONOTONIC_RAW", time.CLOCK_MONOTONIC))
+    return time.time(), awake, cont
+
+
+def _sysctl_raw(name: str, size: int = 64) -> bytes | None:
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.dylib", use_errno=True)
+        buf = ctypes.create_string_buffer(size)
+        n = ctypes.c_size_t(size)
+        if libc.sysctlbyname(name.encode(), buf, ctypes.byref(n), None, ctypes.c_size_t(0)) != 0:
+            return None
+        return buf.raw[:n.value]
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def boot_session() -> str:
+    """This boot's identity (kern.bootsessionuuid): new at every boot, and
+    unlike the boot time it does not move when the wall clock is changed."""
+    raw = _sysctl_raw("kern.bootsessionuuid")
+    return raw.split(b"\0", 1)[0].decode("ascii", "replace") if raw else ""
+
+
+def last_wake() -> float | None:
+    """When the Mac last woke (kern.waketime), or None if it has not slept
+    since boot. The second witness to a sleep, beside the two clocks."""
+    raw = _sysctl_raw("kern.waketime", 16)
+    if not raw or len(raw) < 16:
+        return None
+    sec, usec = struct.unpack("qi", raw[:12])
+    return sec + usec / 1e6 if sec > 0 else None
+
+
+def classify_beat(dw: float, da: float, dc: float, interval: float, late: float,
+                  woke_inside: bool = False) -> tuple[str, dict]:
+    """One beat's class from the three clocks' advance since the last beat.
+    '' is an ordinary beat. Kept apart from the loop so the tests can state
+    each case in numbers."""
+    asleep = dc - da
+    late_s = da - interval
+    step = dw - dc
+    facts = {"late_s": round(max(late_s, 0.0), 3)}
+    if asleep >= STALL_SLEEP_MIN or (woke_inside and dc - interval > late):
+        facts["asleep_s"] = round(max(asleep, 0.0), 3)
+        return "sleep", facts
+    if late_s > late:
+        if abs(step) > STALL_CLOCK_STEP:
+            facts["clock_step_s"] = round(step, 3)
+        return "stall", facts
+    if abs(step) > STALL_CLOCK_STEP:
+        facts["clock_step_s"] = round(step, 3)
+        return "clock-change", facts
+    return "", facts
+
+
+def _stall_append(path: Path, rec: dict) -> None:
+    """One line, one write, no fsync; a log past STALL_ROTATE_BYTES is moved to
+    <name>.1 first, so the two together stay under a megabyte."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.stat().st_size > STALL_ROTATE_BYTES:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _ndjson_read(path: Path) -> list[dict]:
+    out = []
+    for p in (path.with_name(path.name + ".1"), path):
+        try:
+            with p.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict):
+                        out.append(r)
+        except OSError:
+            continue
+    return out
+
+
+def stall_top(sample: dict | None) -> dict:
+    """What a stall record keeps of the light sample taken at recovery: the
+    load, the process count and the heaviest few by CPU."""
+    if not sample:
+        return {}
+    procs = sorted(sample.get("procs", []),
+                   key=lambda p: p[2] if isinstance(p[2], (int, float)) else 0, reverse=True)
+    return {"load": sample.get("load"), "cores": sample.get("cores"),
+            "processes": len(sample.get("procs", [])),
+            "top": [{"pid": p[0], "cpu_pct": p[2], "rss_kb": p[3], "command": str(p[5])[:200]}
+                    for p in procs[:STALL_TOP]]}
+
+
+class Heartbeat:
+    """The beat inside procwatch's loop. beat() is three clock reads, a few
+    comparisons and a counter; every BEAT_STATE_EVERY seconds one 512-byte
+    write in place; every hour one line of the lateness distribution. A `ps`
+    is run only at recovery from a stall, never per beat.
+
+    Every entry point is called through guard(): the heartbeat must never be
+    the reason procwatch stops."""
+
+    def __init__(self, interval: float, late: float = None, root: Path = None,
+                 clocks=None, boot=None, sample=None, wake=None, report_dirs=None):
+        self.interval = float(interval)
+        self.late = STALL_LATE if late is None else float(late)
+        self.root = root or STALLS
+        self.clocks = clocks or stall_clocks
+        self.boot_fn = boot or boot_session
+        self.sample = sample if sample is not None else (lambda note: light_sample(note=note))
+        self.wake = wake or last_wake
+        self.report_dirs = REPORT_DIRS if report_dirs is None else tuple(report_dirs)
+        self.boot = ""
+        self.last: tuple[float, float, float] | None = None
+        self.fd = None
+        self.state_at = self.log_at = self.reports_at = self.sample_at = None
+        self.seen_reports: set[str] = set()
+        self.dir_mtimes: dict[str, float] = {}
+        self.failed = False
+        self._reset_counts()
+
+    # ---- the lateness distribution
+    def _reset_counts(self) -> None:
+        self.counts = [0] * (len(BEAT_BUCKETS_MS) + 1)
+        self.beats = 0
+        self.max_late = 0.0
+        self.sum_late = 0.0
+        self.gaps = {}
+
+    def _count(self, late_s: float) -> None:
+        ms = max(late_s, 0.0) * 1000.0
+        i = 0
+        for edge in BEAT_BUCKETS_MS:
+            if ms <= edge:
+                break
+            i += 1
+        self.counts[i] += 1
+        self.beats += 1
+        self.sum_late += ms
+        if ms > self.max_late:
+            self.max_late = ms
+
+    def distribution(self, wall: float) -> dict:
+        labels = [f"<={e}ms" for e in BEAT_BUCKETS_MS] + [f">{BEAT_BUCKETS_MS[-1]}ms"]
+        return {"ts": _iso_ms(wall), "interval_s": self.interval, "late_threshold_s": self.late,
+                "beats": self.beats, "late_ms_mean": round(self.sum_late / self.beats, 3) if self.beats else 0,
+                "late_ms_max": round(self.max_late, 1),
+                "late_ms": dict(zip(labels, self.counts)), "gaps": self.gaps, "pid": os.getpid()}
+
+    def _flush_distribution(self, wall: float) -> None:
+        if self.beats:
+            _stall_append(self.root / BEAT_LOG, self.distribution(wall))
+        self._reset_counts()
+
+    # ---- the last-beat file
+    def _write_state(self, t: tuple, stopped: bool = False) -> None:
+        if self.fd is None:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.fd = os.open(self.root / BEAT_STATE, os.O_RDWR | os.O_CREAT, 0o600)
+        doc = json.dumps({"v": 1, "wall": round(t[0], 3), "awake": round(t[1], 3), "cont": round(t[2], 3),
+                          "boot": self.boot, "pid": os.getpid(), "interval_s": self.interval,
+                          "late_s": self.late, "stopped": stopped}, separators=(",", ":"))
+        os.pwrite(self.fd, doc.encode("ascii").ljust(BEAT_STATE_BYTES - 1) + b"\n", 0)
+
+    def _read_state(self) -> dict | None:
+        try:
+            doc = json.loads((self.root / BEAT_STATE).read_text())
+            return doc if isinstance(doc, dict) and "wall" in doc else None
+        except (OSError, ValueError):
+            return None
+
+    def _record(self, cls: str, start: float, end: float, detail: str, **facts) -> dict:
+        rec = {"ts": _iso_ms(end), "class": cls, "start": _iso_ms(start), "end": _iso_ms(end),
+               "seconds": round(max(end - start, 0.0), 3), "source": "heartbeat", "detail": detail}
+        rec.update(facts)
+        _stall_append(self.root / STALL_LOG, rec)
+        self.gaps[cls] = self.gaps.get(cls, 0) + 1
+        return rec
+
+    # ---- the loop's entry points
+    def start(self) -> dict | None:
+        """The first beat. What the previous run left in the last-beat file
+        says whether the Mac restarted in between (a new boot session), or
+        only this process did."""
+        prev = self._read_state()
+        self.boot = self.boot_fn()
+        t = self.clocks()
+        rec = None
+        self.seen_reports = {r["report"] for r in _ndjson_read(self.root / STALL_LOG) if r.get("report")}
+        if prev:
+            down = t[0] - float(prev.get("wall", t[0]))
+            clean = bool(prev.get("stopped"))
+            how = ("a clean stop was recorded" if clean else
+                   "no clean stop was recorded: a panic, a forced power-off, a power loss or a kill")
+            if prev.get("boot") and self.boot and prev["boot"] != self.boot:
+                rec = self._record("restart", prev["wall"], t[0],
+                                   f"the Mac restarted (a new boot session); {how}",
+                                   clean_stop=clean, boot=self.boot, up_s=round(t[2], 1))
+            elif down > self.late + float(prev.get("interval_s", self.interval)):
+                rec = self._record("detector-down", prev["wall"], t[0],
+                                   f"procwatch was not running (same boot session); {how}",
+                                   clean_stop=clean)
+        self.state_at = self.log_at = self.reports_at = t[1]
+        self._write_state(t)
+        self.reports()
+        self.last = self.clocks()                    # reading the reports is not the first beat's lateness
+        return rec
+
+    def beat(self) -> dict | None:
+        """One pass of the loop. Returns the record it wrote, if it wrote one."""
+        if self.last is None:
+            return self.start()
+        t = self.clocks()
+        dw, da, dc = (t[i] - self.last[i] for i in range(3))
+        woke = False
+        if dc - self.interval > self.late:           # only a late beat asks the kernel when it woke
+            w = self.wake()
+            woke = w is not None and self.last[0] < w <= t[0] + 1
+        cls, facts = classify_beat(dw, da, dc, self.interval, self.late, woke)
+        rec = None
+        if cls != "sleep":
+            self._count(facts["late_s"])             # a sleep is not lateness
+        if cls == "sleep":
+            rec = self._record("sleep", self.last[0], t[0], "the Mac slept", **facts)
+        elif cls == "clock-change":
+            rec = self._record("clock-change", t[0], t[0],
+                               f"the wall clock was set {abs(facts['clock_step_s']):.1f}s "
+                               f"{'forward' if facts['clock_step_s'] > 0 else 'back'}", **facts)
+        elif cls == "stall":
+            # start: when the missed beat was due. Taken from the awake clock,
+            # so a wall clock set during the stall does not move it.
+            start = t[0] - facts["late_s"]
+            if self.sample_at is None or t[1] - self.sample_at >= STALL_SAMPLE_EVERY:
+                self.sample_at = t[1]
+                try:
+                    facts.update(stall_top(self.sample(f"stall recovery: beat {facts['late_s']:.1f}s late")))
+                except Exception as e:               # noqa: BLE001
+                    facts["sample_error"] = f"{type(e).__name__}: {e}"
+            else:
+                facts["sample_skipped"] = f"one recovery sample per {STALL_SAMPLE_EVERY:g}s"
+            rec = self._record("stall", start, t[0],
+                               f"procwatch's {self.interval:g}s beat came {facts['late_s']:.1f}s late "
+                               f"while the Mac was awake", **facts)
+            t = self.clocks()                        # the recovery work is not the next beat's lateness
+        self.last = t
+        if t[1] - self.state_at >= BEAT_STATE_EVERY or rec:
+            self.state_at = t[1]
+            self._write_state(t)
+        if t[1] - self.log_at >= BEAT_LOG_EVERY:
+            self.log_at = t[1]
+            self._flush_distribution(t[0])
+        if t[1] - self.reports_at >= STALL_REPORTS_EVERY:
+            self.reports_at = t[1]
+            self.reports()
+            self.last = self.clocks()
+        return rec
+
+    def reports(self) -> list[dict]:
+        """New hang, spin, watchdog and panic reports, written to the log once
+        each. Two stat calls when nothing is new."""
+        out = []
+        for d in self.report_dirs:
+            try:
+                m = d.stat().st_mtime
+            except OSError:
+                continue
+            if self.dir_mtimes.get(str(d)) == m:
+                continue
+            self.dir_mtimes[str(d)] = m
+            for rec in reports_scan([d], skip=self.seen_reports):
+                _stall_append(self.root / STALL_LOG, rec)
+                out.append(rec)
+        return out
+
+    def note_events(self, events: list[dict]) -> list[dict]:
+        """procwatch already sees every start. The window server starting
+        again while the Mac stays up is the trace a frozen user interface
+        leaves when the system's watchdog ends it."""
+        out = []
+        for e in events:
+            if e.get("event") == "start" and os.path.basename(e.get("exe", "")) == WINDOW_SERVER:
+                at = _epoch(e["ts"])
+                out.append(self._record("ui-restart", at, at,
+                                        f"the window server started again (pid {e.get('pid')}): "
+                                        "the display server of the login session was replaced",
+                                        source="procwatch", pid=e.get("pid")))
+        return out
+
+    def stop(self) -> None:
+        """A clean stop: the distribution so far and a marked last beat, so the
+        next start can tell a shutdown from a panic or a kill."""
+        if self.last is None:
+            return
+        t = self.clocks()
+        self._flush_distribution(t[0])
+        self._write_state(t, stopped=True)
+
+    def mark_stopped(self) -> None:
+        """The signal handler's part of stop(): one write, nothing else."""
+        if self.last is not None:
+            self._write_state(self.clocks(), stopped=True)
+
+    def guard(self, fn, *args):
+        """Run one heartbeat call; say a failure once and carry on."""
+        try:
+            return fn(*args)
+        except Exception as e:                       # noqa: BLE001 — procwatch outlives its heartbeat
+            if not self.failed:
+                self.failed = True
+                print(f"procwatch: heartbeat: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            return None
+
+
+# ---- the system's own reports
+_REPORT_TIME = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(\.\d+)? ([-+]\d{4})")
+_CHECKIN = re.compile(r"(\d+) seconds since last successful checkin")
+REPORT_READ_MAX = 8 * 1024 * 1024
+REPORT_HEAD = 16 * 1024
+
+
+def _report_time(text: str) -> float | None:
+    m = _REPORT_TIME.search(text or "")
+    if not m:
+        return None
+    try:
+        return datetime.strptime(f"{m.group(1)} {m.group(3)}", "%Y-%m-%d %H:%M:%S %z").timestamp() \
+            + float(m.group(2) or 0)
+    except ValueError:
+        return None
+
+
+def _watchdog_why(text: str) -> str:
+    """The part of a watchdog reason that says what stopped answering and for
+    how long, without the preamble and the lifetime check-in count."""
+    text = " ".join((text or "").split())
+    text = text.partition("with context:")[2].strip() or text
+    return re.sub(r",? \d+ total successful.*$", "", text)
+
+
+def _report_fields(head: str) -> dict:
+    """The `Key:   value` lines at the top of a hang or spin report."""
+    out = {}
+    for line in head.splitlines():
+        k, sep, v = line.partition(":")
+        if sep and k and not k.startswith(" ") and k not in out:
+            out[k.strip()] = v.strip()
+    return out
+
+
+def report_evidence(path: Path) -> dict | None:
+    """One report as a stall record, or None when it is not evidence of one.
+    Reads the head of a hang, spin or panic report and the whole of a crash
+    report only when it names the watchdog. Never raises on a report it cannot
+    read: the reports are the system's, and their format is not ours."""
+    name = path.name
+    low = name.lower()
+    kind = ("hang" if low.endswith(".hang") else "spin" if low.endswith(".spin") else
+            "panic" if low.endswith(".panic") else "ips" if low.endswith(".ips") else
+            "reset" if low.startswith("resetcounter") and low.endswith(".diag") else "")
+    if not kind or name.startswith("."):
+        return None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(REPORT_HEAD)
+            rest = fh.read(REPORT_READ_MAX) if kind == "ips" and len(head) == REPORT_HEAD else ""
+    except OSError:
+        return None
+
+    def rec(cls, start, end, detail, **facts):
+        if end is None:
+            return None
+        start = end if start is None else start
+        return {"ts": _iso_ms(end), "class": cls, "start": _iso_ms(start), "end": _iso_ms(end),
+                "seconds": round(max(end - start, 0.0), 3), "source": "report",
+                "detail": " ".join(detail.split())[:400], "report": name, **facts}
+
+    if kind == "ips":
+        text = head + rest
+        if '"WATCHDOG"' not in text:
+            return None
+        try:
+            body = json.loads(text.partition("\n")[2])
+        except ValueError:
+            return None
+        term = body.get("termination") or {}
+        if term.get("namespace") != "WATCHDOG":
+            return None
+        proc = str(body.get("procName", ""))
+        why = " ".join(str(x) for x in (term.get("details") or term.get("reasons") or []))
+        end = _report_time(str(body.get("captureTime", "")))
+        m = _CHECKIN.search(why)
+        start = end - int(m.group(1)) if (m and end is not None) else end
+        cls = "ui-freeze" if proc == WINDOW_SERVER else "watchdog"
+        return rec(cls, start, end,
+                   f"{proc} stopped answering and the system watchdog ended it: {_watchdog_why(why)}",
+                   process=proc)
+    if kind in ("hang", "spin"):
+        f = _report_fields(head)
+        start, end = _report_time(f.get("Date/Time", "")), _report_time(f.get("End time", ""))
+        proc = f.get("Command", "")
+        if "watchdog" in low or "watchdog" in f.get("Event", ""):
+            why = f.get("Reason", "")
+            m = _CHECKIN.search(why)
+            if m and start is not None:
+                start -= int(m.group(1))
+            cls = "ui-freeze" if proc == WINDOW_SERVER else "watchdog"
+            return rec(cls, start, end or start,
+                       f"{proc} stopped answering the system watchdog: {_watchdog_why(why)}", process=proc)
+        if kind == "hang":
+            return rec("app-hang", start, end or start,
+                       f"{proc} did not respond for {f.get('Duration', '?')}", process=proc)
+        return rec("spin", start, end or start,
+                   f"{proc}: {f.get('Event', 'spin')} for {f.get('Duration', '?')}", process=proc)
+    if kind == "panic":
+        m = re.search(r'"panicString"\s*:\s*"((?:[^"\\]|\\.)*)', head)
+        why = (m.group(1).split("\\n")[0] if m else "").replace('\\"', '"').replace("\\/", "/")
+        why = re.sub(r"^panic\(cpu \d+ caller 0x[0-9a-f]+\): ", "", why)
+        at = _report_time(head.partition("\n")[0])
+        return rec("panic", at, at, f"kernel panic (reported at the next boot): {why or 'no panic string read'}")
+    f = _report_fields(head)
+    at = _report_time(f.get("Date", "")) or _report_time(head.partition("\n")[0])
+    return rec("reset", at, at, f"the Mac was reset; boot faults: {f.get('Boot faults', '?')}")
+
+
+def reports_scan(dirs=None, skip: set = None) -> list[dict]:
+    """Evidence from every report in the folders not already in `skip` (which
+    this adds to). A folder that cannot be read is passed over."""
+    out = []
+    skip = set() if skip is None else skip
+    for d in (REPORT_DIRS if dirs is None else dirs):
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            if n in skip:
+                continue
+            skip.add(n)
+            r = report_evidence(Path(d) / n)
+            if r:
+                out.append(r)
+    return out
+
+
+# ---- backfill from the light samples
+def power_sleeps() -> list[tuple[float, float]]:
+    """(slept, woke) pairs from the power log. Costly (the log runs to tens of
+    megabytes), so the backfill asks only when a gap needs it. A seam."""
+    rc, out = _run(["pmset", "-g", "log"], 120)
+    if rc != 0:
+        return []
+    pairs, slept = [], None
+    for line in out.splitlines():
+        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [-+]\d{4}) (Sleep|Wake|DarkWake)\s", line)
+        if not m:
+            continue
+        at = _report_time(m.group(1))
+        if m.group(2) == "Sleep":
+            slept = at if slept is None else slept
+        elif slept is not None:
+            pairs.append((slept, at))
+            slept = None
+    return pairs
+
+
+def _slim_proc(line: str, needle: str) -> tuple[int, int] | None:
+    """(pid, elapsed_s) of the first process whose command contains needle,
+    read from a light sample's raw line without parsing its 900 processes."""
+    at = line.find(needle)
+    if at < 0:
+        return None
+    lo = line.rfind("[", 0, at)
+    f = line[lo + 1:at].split(",", 5)
+    try:
+        return int(f[0]), int(f[4])
+    except (ValueError, IndexError):
+        return None
+
+
+def light_slim(root: Path = None, since: str = ""):
+    """Each light sample since `since`, oldest file first, as the few facts the
+    backfill needs: its time, launchd's age (the boot time), the window
+    server's pid and age, the sampler's age. The raw line comes too, parsed
+    only for the samples that end a gap."""
+    root = root or LIGHT
+    for path in sorted(root.glob("light-*.ndjson.gz")):
+        if since and path.name[6:14] < since[:10].replace("-", ""):
+            continue
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    m = re.match(r'\{"ts":"([^"]+)"', line)
+                    if not m or m.group(1) < since:
+                        continue
+                    t = _epoch(m.group(1))
+                    p1 = re.search(r'"procs":\[\[1,\d+,[^,\[\]]*,[^,\[\]]*,(\d+),', line)
+                    ws = _slim_proc(line, "/WindowServer -daemon")
+                    sm = _slim_proc(line, "sysobs watch")
+                    yield {"ts": m.group(1), "t": t, "boot": t - int(p1.group(1)) if p1 else None,
+                           "ws": ws, "sampler_age": sm[1] if sm else None, "line": line}
+        except (EOFError, OSError, zlib.error):
+            continue
+
+
+def stalls_backfill(root: Path = None, since: str = "", late: float = None, sleeps=None) -> list[dict]:
+    """Classify what the light samples already on disk show: a late sample
+    (restart when launchd's start time changed, sleep when the power log has
+    one in the gap, detector-down when the sampler itself was restarted, stall
+    otherwise) and a window server that was replaced between two samples. A
+    wall-clock change cannot be told from samples and is not reported here."""
+    late = STALL_BACKFILL_LATE if late is None else late
+    sleeps_fn = sleeps or power_sleeps
+    pairs, prev, prev_gap = [], None, None
+    for b in light_slim(root, since):
+        line = b.pop("line")
+        a, prev = prev, b
+        if a is None:
+            continue
+        gap = b["t"] - a["t"]
+        # Only a sample that ends something unusual is parsed in full, for
+        # what was heaviest when the samples came back.
+        odd = (prev_gap is None or abs(gap - prev_gap) > 10 or a["boot"] is None or b["boot"] is None
+               or abs(b["boot"] - a["boot"]) > 30 or (a["ws"] or [0])[0] != (b["ws"] or [0])[0])
+        if odd:
+            try:
+                b["top"] = stall_top(json.loads(line))
+            except ValueError:
+                pass
+        prev_gap = gap
+        pairs.append((a, b, gap))
+    gaps = sorted(g for _, _, g in pairs)
+    step = gaps[len(gaps) // 2] if gaps else 300.0
+    out, slept = [], None
+
+    def rec(cls, start, end, detail, b, **facts):
+        out.append({"ts": _iso_ms(end), "class": cls, "start": _iso_ms(start), "end": _iso_ms(end),
+                    "seconds": round(max(end - start, 0.0), 3), "source": "backfill",
+                    "detail": detail, **facts, **b.get("top", {})})
+
+    for a, b, gap in pairs:
+        if (a["boot"] is not None and b["boot"] is not None
+                and b["boot"] - a["boot"] > 30 and b["boot"] > a["t"] - 30):
+            rec("restart", a["t"], b["t"],
+                f"the Mac restarted: it booted at {_iso_ms(b['boot'])[:19]}Z, "
+                f"{_dur(max(b['boot'] - a['t'], 0))} after the last sample before it", b,
+                boot_at=_iso_ms(b["boot"]), late_s=round(gap - step, 1))
+            continue
+        if a["ws"] and b["ws"] and a["ws"][0] != b["ws"][0] and b["t"] - b["ws"][1] > a["t"] - 2:
+            at = b["t"] - b["ws"][1]
+            rec("ui-restart", at, at,
+                f"the window server was replaced between two samples (pid {a['ws'][0]} to {b['ws'][0]}): "
+                "the display server of the login session started again while the Mac stayed up", b,
+                pid=b["ws"][0])
+        if gap - step > late:
+            if slept is None:
+                slept = list(sleeps_fn())
+            asleep = sum(max(0.0, min(w, b["t"]) - max(s, a["t"])) for s, w in slept)
+            if asleep >= STALL_SLEEP_MIN:
+                rec("sleep", a["t"], b["t"], f"the Mac slept for {_dur(asleep)} of this gap (power log)", b,
+                    asleep_s=round(asleep, 1), late_s=round(gap - step, 1))
+            elif b["sampler_age"] is not None and b["sampler_age"] < gap - 1:
+                rec("detector-down", a["t"], b["t"],
+                    "the sampler was restarted in this gap (same boot): it was not running", b,
+                    late_s=round(gap - step, 1))
+            else:
+                rec("stall", a["t"] + step, b["t"],
+                    f"a light sample due every {_dur(step)} came {_dur(gap - step)} late "
+                    "with no sleep and no restart on record", b, late_s=round(gap - step, 1))
+    return out
+
+
+# ---- reading
+def stalls_collect(since: float, backfill: bool = False, root: Path = None,
+                   report_dirs=None, light_root: Path = None, sleeps=None) -> list[dict]:
+    """Everything known about stalls since `since` (epoch): the heartbeat's
+    records, the system's reports (those already logged and those still only
+    in the report folders) and, when asked, the backfill."""
+    root = root or STALLS
+    recs = _ndjson_read(root / STALL_LOG)
+    have = {r["report"] for r in recs if r.get("report")}
+    recs += reports_scan(report_dirs, skip=set(have))
+    if backfill:
+        recs += stalls_backfill(light_root, _iso_ms(since), sleeps=sleeps)
+    seen, out = set(), []
+    for r in recs:
+        try:
+            end = _epoch(r["end"])
+        except (KeyError, ValueError):
+            continue
+        key = (r.get("report") or "", r.get("class"), r.get("start"), r.get("source"))
+        if end < since or key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    out.sort(key=lambda r: (r["start"], r["end"]))
+    proof = [r for r in out if r["source"] == "report"]
+    for r in out:
+        if r["class"] in ("restart", "stall", "detector-down", "ui-restart") and r["source"] != "report":
+            s, e = _epoch(r["start"]) - 600, _epoch(r["end"]) + 600
+            near = [p for p in proof if s <= _epoch(p["end"]) <= e]
+            near.sort(key=lambda p: p["class"] not in ("ui-freeze", "panic", "reset"))
+            if near:
+                r["evidence"] = [f"{p['class']}: {p['detail']}" for p in near[:4]]
+    return out
+
+
+def heartbeat_status(root: Path = None) -> dict:
+    root = root or STALLS
+    try:
+        st = json.loads((root / BEAT_STATE).read_text())
+    except (OSError, ValueError):
+        return {"present": False}
+    age = time.time() - float(st.get("wall", 0))
+    return {"present": True, "last_beat": _iso_ms(float(st.get("wall", 0))), "age_s": round(age, 1),
+            "interval_s": st.get("interval_s"), "late_threshold_s": st.get("late_s"),
+            "stopped": bool(st.get("stopped")), "pid": st.get("pid"),
+            "beating": not st.get("stopped") and age < 3 * BEAT_STATE_EVERY}
+
+
+def beats_summary(since: float, root: Path = None) -> dict:
+    """The lateness distribution over the window, summed from the hourly lines."""
+    rows = [r for r in _ndjson_read((root or STALLS) / BEAT_LOG)
+            if "late_ms" in r and _epoch(r.get("ts", "1970-01-01T00:00:00Z")) >= since]
+    hist: dict[str, int] = {}
+    for r in rows:
+        for k, v in r["late_ms"].items():
+            hist[k] = hist.get(k, 0) + int(v)
+    beats = sum(r.get("beats", 0) for r in rows)
+    return {"lines": len(rows), "beats": beats,
+            "late_ms_max": max((r.get("late_ms_max", 0) for r in rows), default=0),
+            "late_ms_mean": round(sum(r.get("late_ms_mean", 0) * r.get("beats", 0) for r in rows) / beats, 3)
+            if beats else 0, "late_ms": hist}
+
+
+def _local(ts: str) -> str:
+    return datetime.fromtimestamp(_epoch(ts)).strftime("%m-%d %H:%M:%S")
+
+
+def cmd_stalls(args) -> int:
+    """Freezes of this Mac, and the gaps that are not freezes, each with its
+    class: what the heartbeat recorded, what the system's own watchdog, hang
+    and panic reports say, and (--backfill) what the light samples show."""
+    m = re.fullmatch(r"(\d+)([smhd])", args.since)
+    if not m:
+        print("--since wants 30m, 2h, 1d", file=sys.stderr)
+        return 2
+    since = time.time() - int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    recs = stalls_collect(since, backfill=args.backfill)
+    if args.cls:
+        recs = [r for r in recs if r["class"] in args.cls]
+    hb = heartbeat_status()
+    if args.beats:
+        dist = beats_summary(since)
+        if args.json:
+            print(json.dumps({"heartbeat": hb, "beats": dist}, indent=2))
+            return 0
+        print(f"{dist['beats']} beats in {dist['lines']} hourly lines; lateness mean {dist['late_ms_mean']} ms, "
+              f"max {dist['late_ms_max']} ms; a stall is over {hb.get('late_threshold_s', STALL_LATE)} s")
+        for k, v in dist["late_ms"].items():
+            print(f"  {k:>9} {v:>9}")
+        return 0
+    if args.json:
+        print(json.dumps({"stalls": recs, "heartbeat": hb, "backfill": bool(args.backfill)}, indent=2))
+        return 0
+    if hb["present"] and hb["beating"]:
+        print(f"heartbeat: beating every {hb['interval_s']}s; a beat over {hb['late_threshold_s']}s late is a stall")
+    elif hb["present"]:
+        print(f"heartbeat: NOT beating; last beat {hb['last_beat']} ({_dur(hb['age_s'])} ago), "
+              + ("a clean stop" if hb["stopped"] else "no clean stop recorded"))
+    else:
+        print("heartbeat: none on record (procwatch has not run with the heartbeat yet); "
+              "reports" + (" and backfill" if args.backfill else "") + " only")
+    sleeps = [r for r in recs if r["class"] == "sleep"]
+    shown = recs if (args.all or args.cls) else [r for r in recs if r["class"] != "sleep"]
+    if not shown:
+        print(f"no stalls on record since {_iso_ms(since)}")
+    else:
+        print(f"{'START (UTC)':<21} {'LOCAL':<14} {'CLASS':<13} {'LASTED':>7}  {'SOURCE':<9} WHAT")
+    for r in shown:
+        lasted = _dur(r["seconds"]) if r.get("seconds") else "-"
+        print(f"{r['start'][:19] + 'Z':<21} {_local(r['start']):<14} {r['class']:<13} {lasted:>7}  "
+              f"{r['source']:<9} {r['detail'][:150]}")
+        if r.get("load"):
+            print(f"{'':<8}at recovery: load {' '.join(str(x) for x in r['load'])}, {r.get('processes')} processes")
+        for p in r.get("top", []):
+            print(f"{'':<8}{p['pid']:>7} {p['cpu_pct']:>6}%  {_short_command(p['command'])[:100]}")
+        for e in r.get("evidence", []):
+            print(f"{'':<8}+ {e[:160]}")
+    if sleeps and not (args.all or args.cls):
+        print(f"({len(sleeps)} sleep(s), {_dur(sum(r['seconds'] for r in sleeps))} in all, not listed: --all)")
+    return 0
 
 
 # ============================================================ selftest
@@ -3153,6 +3949,22 @@ def selftest() -> int:
     check("noise: -10mA with 103W headroom", _capped(-10, 103800), 0)
     check("noise: -21mA with 70W headroom", _capped(-21, 70200), 0)
     check("charging is never capped", _capped(6110, 20000), 0)
+
+    # ---- stalls: the heartbeat's classes from the three clocks (wall, awake,
+    # continuous), and the one report format that names a frozen window server.
+    check("beat on time", classify_beat(1.0, 1.0, 1.0, 1.0, 5.0)[0], "")
+    check("beat 8 s late while awake is a stall", classify_beat(9.0, 9.0, 9.0, 1.0, 5.0),
+          ("stall", {"late_s": 8.0}))
+    check("an hour on the continuous clock only is a sleep",
+          classify_beat(3601.0, 1.0, 3601.0, 1.0, 5.0)[0], "sleep")
+    check("the wall clock alone moving is a clock change",
+          classify_beat(121.0, 1.0, 1.0, 1.0, 5.0)[0], "clock-change")
+    check("watchdog reason keeps what stopped answering",
+          _watchdog_why("checkin with service: WindowServer (0 induced crashes) returned not alive "
+                        "with context: unresponsive work processor(s): WindowServer main thread "
+                        "40 seconds since last successful checkin, 17436 total successful checkins since 1 seconds ago"),
+          "unresponsive work processor(s): WindowServer main thread 40 seconds since last successful checkin")
+    check("report time with a zone", _report_time("2026-12-21 19:29:43.2082 -0700"), 1797906583.2082)
 
     for line in fails:
         print(f"FAIL {line}")
@@ -3910,7 +4722,23 @@ def main(argv=None) -> int:
     sp.add_argument("--seconds", type=float, default=0, help="0 = until killed")
     sp.add_argument("--echo", action="store_true", help="also print events as they happen")
     sp.add_argument("--quiet", action="store_true")
+    sp.add_argument("--late", type=float, default=None,
+                    help="heartbeat: a pass this many seconds late is a stall "
+                         "(default 5, or SYSOBS_STALL_LATE)")
+    sp.add_argument("--no-heartbeat", action="store_true",
+                    help="do not record stalls (also SYSOBS_HEARTBEAT=0)")
     sp.set_defaults(fn=cmd_procwatch)
+
+    sp = common(sub.add_parser("stalls", help="freezes of this Mac, and the gaps that are not"))
+    sp.add_argument("--since", default="7d", help="30m, 2h, 1d (default 7d)")
+    sp.add_argument("--backfill", action="store_true",
+                    help="also classify the gaps in the light samples already on disk")
+    sp.add_argument("--class", dest="cls", action="append", choices=STALL_CLASSES, default=[],
+                    help="only this class (repeatable)")
+    sp.add_argument("--all", action="store_true", help="list each sleep too")
+    sp.add_argument("--beats", action="store_true",
+                    help="the heartbeat's own lateness distribution, for tuning the threshold")
+    sp.set_defaults(fn=cmd_stalls)
 
     sp = common(sub.add_parser("light", help="the light per-tick process samples"))
     sp.add_argument("--since", default="1h", help="30m, 2h, 1d (default 1h)")

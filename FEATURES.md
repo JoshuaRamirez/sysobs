@@ -13,7 +13,17 @@
 - Priority under load: over 2x cores of load, user-interactive QoS, tier 0,
   children under `taskpolicy -t 0 -l 0`.
 
+- Stall heartbeat (inside `procwatch`): three clocks a pass; a pass over 5 s
+  late is recorded at recovery as `stall`, `sleep`, `clock-change`, and at
+  start `restart` or `detector-down`; the window server starting again is
+  `ui-restart`; new system watchdog, hang, spin and panic reports are logged
+  once each. `stalls/` beside the store, about 8 KB a day.
+
 ## Reading
+
+- `stalls`: freezes and the gaps that are not, by class, with what was
+  heaviest at recovery; `--backfill` classifies gaps in the light samples;
+  `--beats` is the heartbeat's lateness distribution.
 
 - `light`: the light samples by window or nearest a time, heaviest first.
 - `list`, `show`, `top`: snapshots, one snapshot, heaviest processes in one.

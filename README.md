@@ -388,6 +388,81 @@ far longer and is always caught. Exact capture of every exec would need
 `/usr/bin/eslogger`, which requires a root LaunchDaemon and a Full Disk Access
 grant — a different trust decision, not just a bigger number.
 
+## Freezes: stalls of the machine and of its user interface
+
+A sample every five minutes cannot see a freeze of seconds to minutes, and a
+freeze of the user interface need not delay a background sampler at all.
+`sysobs stalls` lists what three sources know, each row with its class:
+
+```sh
+sysobs stalls                  # the last 7 days
+sysobs stalls --since 2d --json
+sysobs stalls --backfill       # also classify the gaps in the light samples on disk
+sysobs stalls --all            # list each sleep too (they are only counted otherwise)
+sysobs stalls --beats          # the heartbeat's own lateness distribution
+```
+
+**The heartbeat.** procwatch's loop is the beat: each pass reads three clocks
+(wall, awake, continuous) and compares them with the last pass. No `ps`, no
+file write and no `fsync` per beat. A pass more than 5 s late (`--late`,
+`SYSOBS_STALL_LATE`) is a gap, and the clocks say which kind:
+
+| class | what the clocks showed |
+|---|---|
+| `stall` | the awake clock itself jumped: the Mac was awake and procwatch was not run |
+| `sleep` | the continuous clock ran ahead of the awake clock (and `kern.waketime` agrees) |
+| `clock-change` | only the wall clock moved |
+| `restart` | at start, the boot session (`kern.bootsessionuuid`) differs from the last beat's; says whether a clean stop was recorded |
+| `detector-down` | at start, same boot session: procwatch itself was not running |
+
+A stall record is written once, at recovery, with one `ps` (a light sample,
+at most one a minute): start, end, seconds late, load, process count and the
+five heaviest processes by CPU.
+
+**The system's own reports.** macOS already checks that the window server
+answers (`watchdogd`, a check-in about every 10 s) and writes a report when it
+does not. `stalls` reads those reports from `/Library/Logs/DiagnosticReports`
+and `~/Library/Logs/DiagnosticReports` (no permission prompt; the first needs
+an admin account) as evidence:
+
+| class | report |
+|---|---|
+| `ui-freeze` | the window server ended by the watchdog (`WindowServer-*.ips`, termination `WATCHDOG`) |
+| `watchdog` | another watched service that stopped answering (`*.userspace_watchdog_timeout.spin`) |
+| `app-hang`, `spin` | one application's hang or spin report |
+| `panic`, `reset` | a kernel panic report, a reset counter |
+
+procwatch looks at the two folders' modification times every five minutes and
+logs each new report once, so the evidence outlives the system's own cleanup.
+procwatch also records `ui-restart` when the window server starts again while
+the Mac stays up. This is the source that sees a frozen user interface: the
+freeze of 21 Dec 2026 left every five-minute sample on time, and the
+watchdog's report gives the unresponsive thread and the 40 s without a
+check-in. sysobs has no probe of its own for this: a probe that calls the
+window server blocks when the server hangs, and whether it reports that
+reliably could not be shown without freezing a window server.
+
+**Backfill.** `--backfill` rereads the light samples: a late sample is a
+`restart` when launchd's start time changed, a `sleep` when the power log
+(`pmset -g log`, read only when a gap needs it) has one in the gap,
+`detector-down` when the sampler itself was restarted, a `stall` otherwise; a
+window server replaced between two samples is a `ui-restart`. A wall-clock
+change cannot be told from samples.
+
+**What it costs.** Measured on a Mac16,5 at a 1 s beat: about 1 µs of CPU a
+beat (under 0.1 s of CPU a day), against procwatch's own poll at 0.3 to 0.4%
+of one core; reading the report folders at start is one pass of about 0.15 s.
+On disk, in `stalls/` beside the store: `beat.json`, 512 bytes rewritten in
+place every 10 s (it never grows); `beats.ndjson`, one line of the lateness
+distribution an hour, about 8 KB a day; `stalls.ndjson`, one record per gap
+or report. The two logs rotate at 512 KB to one `.1` file each, so the folder
+stays under 2.1 MB.
+
+**What it cannot see.** A stall record means procwatch was not run for that
+long while the Mac was awake; a `SIGSTOP` of procwatch itself reads the same.
+A freeze that ends in a forced power-off is a `restart` with no clean stop
+recorded, its start known to within 10 s (the last-beat file's period).
+
 ## What it cannot see, and says so
 
 Every collector writes a `collector_run` row with its status, duration, row
@@ -629,7 +704,7 @@ never to the sysobs store.
 
 ## Selftest
 
-`sysobs selftest` runs 75 fixtures in a temporary store, no privileges and no
+`sysobs selftest` runs its fixtures in a temporary store, no privileges and no
 network. They cover the places this tool breaks quietly rather than the places
 it is obviously right:
 

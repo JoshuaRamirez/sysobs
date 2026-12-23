@@ -6,6 +6,18 @@ this project uses [Semantic Versioning](https://semver.org).
 ## [Unreleased]
 
 ### Added
+- **Freeze (stall) detection.** `sysobs stalls [--since 7d] [--backfill] [--all] [--class C] [--beats] [--json]`.
+  procwatch's loop is now also a heartbeat: three clock reads a pass (wall, awake, continuous); a pass over 5 s
+  late (`procwatch --late`, `SYSOBS_STALL_LATE`) is written once, at recovery, as `stall` (with load and the five
+  heaviest processes from one `ps`), `sleep` or `clock-change`; at start a new boot session is a `restart` (clean
+  stop recorded or not) and the same one is `detector-down`. The system's watchdog, hang, spin and panic reports
+  are read as evidence (`ui-freeze`, `watchdog`, `app-hang`, `spin`, `panic`, `reset`), and the window server
+  starting again is `ui-restart`. `--backfill` classifies the gaps in the light samples already on disk.
+  Data in `stalls/` beside the store: `beat.json` (512 bytes, in place), `beats.ndjson` (the lateness
+  distribution, a line an hour, about 8 KB a day), `stalls.ndjson`. `procwatch --no-heartbeat` or
+  `SYSOBS_HEARTBEAT=0` turns it off.
+- procwatch handles SIGTERM: it marks a clean stop, writes the events it holds to the spool and exits 0
+  (before, the events of its last flush period were lost when launchd stopped it).
 - `sysobs remote add|list|pull|watch`: another machine's light samples, pulled read-only over SSH (rsync) into
   `hosts/<name>/light/`, each pull's outcome logged. `install.sh` adds the `sysobs-remote` job under substrate.
 - `sysobs light --host <name>`, and `--summary` (mean and peak %cpu and peak memory per command over the window).
