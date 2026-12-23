@@ -18,6 +18,10 @@ this project uses [Semantic Versioning](https://semver.org).
   Data in `stalls/` beside the store: `beat.json` (512 bytes, in place), `beats.ndjson` (the lateness
   distribution, a line an hour, about 8 KB a day), `stalls.ndjson`. `procwatch --no-heartbeat` or
   `SYSOBS_HEARTBEAT=0` turns it off.
+- Stalls, after a second review: a record that cannot be written no longer makes later on-time beats read as a
+  stall; a restart whose record cannot be written is kept for the retry instead of lost; two threads appending at
+  the rotation point no longer overwrite the rotated log; a log line whose `report` is not text no longer stops
+  `sysobs stalls` or the heartbeat's start.
 - procwatch handles SIGTERM: it marks a clean stop, writes the events it holds to the spool and exits 0
   (before, the events of its last flush period were lost when launchd stopped it).
 - `sysobs remote add|list|pull|watch`: another machine's light samples, pulled read-only over SSH (rsync) into

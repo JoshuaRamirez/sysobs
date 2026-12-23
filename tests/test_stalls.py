@@ -401,6 +401,111 @@ class Cost(Base):
         self.assertTrue(p.with_name(p.name + ".1").exists())
 
 
+class FailedWrites(Base):
+    """A record that cannot be written must not bend what comes after it."""
+
+    def block_log(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / self.m.STALL_LOG).mkdir()                  # an append to a folder fails
+
+    def unblock_log(self):
+        (self.root / self.m.STALL_LOG).rmdir()
+
+    def test_a_record_that_could_not_be_written_does_not_make_later_beats_late(self):
+        hb = self.beat()
+        hb.start()
+        self.block_log()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.clock.tick(1.0, asleep=600.0)
+            self.assertIsNone(hb.guard(hb.beat), "the sleep record could not be written")
+            for _ in range(31):                                 # 31 beats, each on time
+                self.clock.tick(1.0)
+                hb.guard(hb.beat)
+        self.unblock_log()
+        for _ in range(3):
+            self.clock.tick(1.0)
+            self.assertIsNone(hb.beat())
+        hb.settle()
+        self.assertEqual(self.log(), [], "no stall and no second sleep: the beats were on time")
+        self.assertEqual(self.samples, [])
+
+    def test_a_restart_whose_record_could_not_be_written_is_not_lost(self):
+        m = self.m
+        hb = self.beat(boot="BOOT-A")
+        hb.start()
+        self.clock.tick(1.0)
+        hb.beat()
+        before = json.loads((self.root / m.BEAT_STATE).read_text())
+        self.block_log()
+        self.clock.t = [self.clock.t[0] + 900.0, 40.0, 40.0]    # the Mac restarted
+        hb2 = self.beat(boot="BOOT-B")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(hb2.guard(hb2.start))
+            self.assertEqual(json.loads((self.root / m.BEAT_STATE).read_text()), before,
+                             "the last beat of the boot before stays until the restart is on record")
+            self.clock.tick(30.0)
+            hb2.guard(hb2.beat)
+        self.unblock_log()
+        self.clock.tick(m.BEAT_RETRY_EVERY)
+        rec = hb2.beat()                                        # the retry, a minute after the failed start
+        self.assertEqual((rec["class"], rec["clean_stop"]), ("restart", False))
+        self.assertEqual(rec["start"], m._iso_ms(before["wall"]))
+        self.assertEqual([r["class"] for r in self.log()], ["restart"])
+        self.assertEqual(json.loads((self.root / m.BEAT_STATE).read_text())["boot"], "BOOT-B")
+        # and a third run does not record it again
+        self.clock.tick(1.0)
+        self.assertIsNone(self.beat(boot="BOOT-B").start())
+
+    def test_two_threads_at_the_rotation_point_keep_the_rotated_file(self):
+        m = self.m
+        path = self.root / m.STALL_LOG
+        self.root.mkdir(parents=True)
+        real_replace = os.replace
+
+        def slow_replace(a, b):                                 # widen the window between the size check and the move
+            time.sleep(0.05)
+            real_replace(a, b)
+        big = "x" * (m.STALL_ROTATE_BYTES + 1) + "\n"
+        with mock.patch.object(m.os, "replace", slow_replace):
+            for trial in range(4):
+                path.write_text(big)
+                go = threading.Barrier(2)
+
+                def append(i):
+                    go.wait(5)
+                    m._stall_append(path, {"class": "stall", "n": i})
+                threads = [threading.Thread(target=append, args=(i,)) for i in range(2)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(10)
+                self.assertEqual(path.with_name(path.name + ".1").stat().st_size, len(big),
+                                 f"trial {trial}: the rotated file was overwritten")
+                self.assertEqual(len(path.read_text().splitlines()), 2, "both records are in the new file")
+
+    def test_a_line_whose_report_is_not_text_does_not_stop_the_reading(self):
+        m = self.m
+        self.root.mkdir(parents=True)
+        good = ('{"class":"stall","start":"2030-01-02T00:00:00.000Z","end":"2030-01-02T00:00:09.000Z",'
+                '"source":"heartbeat","seconds":9}\n')
+        odd = ('{"class":"watchdog","start":"2030-01-02T01:00:00.000Z","end":"2030-01-02T01:00:40.000Z",'
+               '"source":"report","seconds":40,"report":%s,"process":%s}\n')
+        (self.root / m.STALL_LOG).write_text(odd % ('["a","b"]', '"logd"') + odd % ('{"x":1}', '["logd"]')
+                                             + odd % ("7", '{"p":1}') + good)
+        hb = self.beat()
+        self.assertIsNone(hb.start())
+        self.assertIsNotNone(hb.last, "the heartbeat started")
+        self.assertEqual(hb.seen_reports, set())
+        recs = m.stalls_collect(0.0, root=self.root, report_dirs=())
+        self.assertEqual([r["class"] for r in recs if r["source"] == "heartbeat"], ["stall"])
+        for r in recs:
+            self.assertNotIsInstance(r.get("report"), (list, dict, int))
+            self.assertNotIsInstance(r.get("process"), (list, dict))
+        for argv in (["stalls", "--since", "36500d", "--json"], ["stalls", "--since", "36500d"]):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(m.main(argv), 0)
+
+
 IPS_WS = ('{"app_name":"WindowServer","timestamp":"2030-01-02 03:05:10.00 -0700","bug_type":"309","name":"WindowServer"}\n'
           + json.dumps({"captureTime": "2030-01-02 03:04:05.2500 -0700", "procName": "WindowServer", "pid": 300,
                         "termination": {"namespace": "WATCHDOG", "details": [
