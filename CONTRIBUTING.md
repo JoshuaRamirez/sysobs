@@ -8,7 +8,7 @@ Small project, few rules, but the rules it has are load-bearing.
 ./bin/sysobs selftest
 ```
 
-That is the contract. 75 fixtures covering the parts that parse someone
+That is the contract: fixtures covering the parts that parse someone
 else's output format — `ps`, `lsof`, `netstat`, `nettop`, `ioreg` — which is
 exactly where this tool breaks quietly when macOS changes its mind about a
 format. **A change that does not keep selftest green is not ready**, and the

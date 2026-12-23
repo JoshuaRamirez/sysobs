@@ -25,7 +25,7 @@ a header, a `CREATE TABLE`, or a check that names columns directly — add it to
 the schema declaration and let all three follow. A composite parent a single
 column cannot express goes in `FACT_PARENT`.
 
-**`sysobs selftest` is the contract, not a smoke test.** 75 fixtures, no
+**`sysobs selftest` is the contract, not a smoke test.** Fixtures only, no
 privileges, no network. Run it after every change. It pins the output formats
 the tool does not own (`ps`, `top`, `lsof`, `netstat`, `ioreg`) and causes the
 store's failure modes deliberately — dangling FK, orphaned fact, column-shifted
@@ -43,6 +43,13 @@ one's rows. Consequences:
 
 - `procwatch` does *not* write tables. It appends NDJSON to `spool/` and the
   snapshot job folds it in.
+- The stall detector (`Heartbeat`, inside procwatch's loop) writes only
+  `stalls/`, beside the store like `light/`. Every heartbeat call goes through
+  `Heartbeat.guard()`: it must never be the reason procwatch stops. Nothing per
+  beat but clock reads. Nothing slow on the loop: the recovery `ps` and the
+  report scan are threads, and the beat clock is never reset across them (a
+  reset there hid every stall that overlapped a scan). Test fixtures hold
+  invented dates, pids and hosts only: the repository is public.
 - Before any in-place migration of existing CSVs, **stop the agent** or write
   through the tool under the lock. A previous migration ran while the agent
   was executing the same script mid-edit and produced a few hundred
