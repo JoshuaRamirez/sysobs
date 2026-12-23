@@ -51,6 +51,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -2873,20 +2874,36 @@ def classify_beat(dw: float, da: float, dc: float, interval: float, late: float)
     return "", facts
 
 
+_STALL_APPEND_LOCK = threading.Lock()
+
+
 def _stall_append(path: Path, rec: dict) -> None:
     """One line, one write, no fsync; a log past STALL_ROTATE_BYTES is moved to
-    <name>.1 first, so the two together stay under a megabyte."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        if path.stat().st_size > STALL_ROTATE_BYTES:
-            os.replace(path, path.with_name(path.name + ".1"))
-    except OSError:
-        pass
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    try:
-        os.write(fd, (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8"))
-    finally:
-        os.close(fd)
+    <name>.1 first, so the two together stay under a megabyte.
+
+    Under one lock from the size check to the write: the loop and the two
+    worker threads all append, and two of them at the rotation point would
+    each move the log, the second move replacing the rotated file with the
+    few lines written since the first."""
+    line = (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8")
+    with _STALL_APPEND_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if path.stat().st_size > STALL_ROTATE_BYTES:
+                os.replace(path, path.with_name(path.name + ".1"))
+        except OSError:
+            pass
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+
+
+def _report_names(recs: list) -> set[str]:
+    """The report names already in the log. A line whose `report` is not text
+    (a list, an object, a number) is not a name and is left out."""
+    return {r["report"] for r in recs if isinstance(r.get("report"), str) and r["report"]}
 
 
 def _ndjson_read(path: Path) -> list[dict]:
@@ -3024,15 +3041,18 @@ class Heartbeat:
         """The first beat. What the previous run left in the last-beat file
         says whether the Mac restarted in between (a new boot session), or
         only this process did. A start that fails (a folder that cannot be
-        written) leaves the heartbeat off; beat() tries again a minute later."""
+        written) leaves the heartbeat off; beat() tries again a minute later.
+
+        The restart or detector-down record is written BEFORE the last-beat
+        file is replaced: if the record cannot be written, the start fails
+        with the previous run's last beat still on disk, and the retry finds
+        it and records the gap then. The other order lost the restart."""
         t = self.clocks()
         self.retry_at = t[1] + BEAT_RETRY_EVERY
         prev = self._read_state()
         self.boot = self.boot_fn()
         rec = None
-        self.seen_reports = {r["report"] for r in _ndjson_read(self.root / STALL_LOG) if r.get("report")}
-        self.state_at = self.log_at = self.reports_at = t[1]
-        self._write_state(t)                         # first: it proves the folder can be written
+        self.seen_reports = _report_names(_ndjson_read(self.root / STALL_LOG))
         if prev:
             down = t[0] - prev["wall"]
             clean = prev["stopped"]
@@ -3046,6 +3066,8 @@ class Heartbeat:
                 rec = self._record("detector-down", prev["wall"], t[0],
                                    f"procwatch was not running (same boot session); {how}",
                                    clean_stop=clean)
+        self._write_state(t)
+        self.state_at = self.log_at = self.reports_at = t[1]
         self.last = t                                # the scan below is off the loop and not excused
         self.failed = False
         self.scan()
@@ -3059,13 +3081,16 @@ class Heartbeat:
             return self.start()
         t = self.clocks()
         dw, da, dc = (t[i] - self.last[i] for i in range(3))
+        # Before anything is written: a record that cannot be written must not
+        # leave this beat's gap to be counted again by every beat after it.
+        self.last = t
         cls, facts = classify_beat(dw, da, dc, self.interval, self.late)
         also_stall = facts.pop("also_stall", False)
         rec = None
         if cls != "sleep":
             self._count(facts["late_s"])             # a sleep is not lateness
         if cls == "sleep":
-            rec = self._record("sleep", self.last[0], t[0], "the Mac slept", **facts)
+            rec = self._record("sleep", t[0] - dw, t[0], "the Mac slept", **facts)
             if also_stall:
                 # Late by the awake clock as well: the beat was held up before
                 # the sleep or after the wake, which the clocks cannot tell apart.
@@ -3514,8 +3539,11 @@ def stalls_collect(since: float, backfill: bool = False, root: Path = None,
     in the report folders) and, when asked, the backfill."""
     root = root or STALLS
     recs = _ndjson_read(root / STALL_LOG)
-    have = {r["report"] for r in recs if r.get("report")}
-    recs += reports_scan(report_dirs, skip=set(have))
+    for r in recs:                                   # a field of another type is dropped, the line is kept
+        for k in ("report", "process"):
+            if k in r and not isinstance(r[k], str):
+                del r[k]
+    recs += reports_scan(report_dirs, skip=_report_names(recs))
     if backfill:
         recs += stalls_backfill(light_root, _iso_ms(since), power=power)
     seen, out = set(), []
